@@ -1,0 +1,46 @@
+[package]
+name = "stararc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "StarArc 简洁压缩归档工具（LZMA2/BCJ + ZPAQ 双引擎，兼容 RAR/RAR5/ZIP/7Z 等解压）"
+
+[lib]
+name = "stararc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "StarArc"
+path = "src/main.rs"
+
+[[bin]]
+name = "stararc-cli"
+path = "src/bin/stararc_cli.rs"
+
+[[bin]]
+name = "stararc-bench"
+path = "bench/bench_cli.rs"
+
+[dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "x11", "default_fonts", "clipboard"] }
+rfd = "=0.15.4"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+xz2 = "=0.1.7"
+tar = "=0.4.47"
+zpaq_rs = { path = "vendor/zpaq_rs" }
+zip = "=9.10.1"
+sevenz-rust2 = { version = "=0.30.0", features = ["compress", "deflate", "aes256"] }
+unrar = "=0.5.8"
+flate2 = "=1.1.11"
+bzip2 = "=0.6.1"
+zstd = { version = "=0.14.6", features = ["zstdmt"] }
+getrandom = "=0.4.4"
+sha2 = "=0.11.3"
+filetime = "=0.2.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

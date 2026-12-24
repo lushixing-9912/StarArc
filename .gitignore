@@ -1,0 +1,20 @@
+/target/
+/dist/
+/.toolchain/
+
+# 本地基准测试生成语料与输出（可由 bench/run_bench.ps1 重新生成）
+/bench/run_bin/
+/bench/run_text/
+/bench/corpus_bin/
+/bench/corpus_text/
+/bench/agent_src/
+/bench/agent.tar
+/bench/agent.zpaq*
+/bench/agent.xz
+/bench/agent.bcj.xz
+/bench/mini_rar_out/
+/bench/mini_src/
+/bench/mini.tar
+/bench/mini.rar
+/bench/mini.xz
+/bench/mini.zpaq
