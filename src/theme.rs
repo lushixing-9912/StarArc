@@ -128,9 +128,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn apply(ctx: &egui::Context) {
-    install_fonts(ctx);
-
+pub fn apply_detailed_style_to(style: &mut egui::Style) {
     let mut visuals = egui::Visuals::light();
     visuals.panel_fill = BG;
     visuals.window_fill = SURFACE;
@@ -173,33 +171,36 @@ pub fn apply(ctx: &egui::Context) {
     widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
     widgets.open.corner_radius = CornerRadius::same(R_CTRL);
 
+    style.visuals = visuals;
+    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+    style.spacing.button_padding = Vec2::new(14.0, 8.0);
+    style.spacing.interact_size.y = 34.0;
+    style.text_styles.insert(
+        TextStyle::Body,
+        FontId::new(14.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(14.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(12.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(22.0, bold_family()),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(13.0, FontFamily::Monospace),
+    );
+}
+
+pub fn apply(ctx: &egui::Context) {
+    install_fonts(ctx);
     ctx.set_theme(egui::ThemePreference::Light);
-    ctx.all_styles_mut(|style| {
-        style.visuals = visuals.clone();
-        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-        style.spacing.button_padding = Vec2::new(14.0, 8.0);
-        style.spacing.interact_size.y = 34.0;
-        style.text_styles.insert(
-            TextStyle::Body,
-            FontId::new(14.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(14.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Small,
-            FontId::new(12.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(22.0, bold_family()),
-        );
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(13.0, FontFamily::Monospace),
-        );
-    });
+    ctx.all_styles_mut(apply_detailed_style_to);
 }
 
 /// 程序内绘制图标：深灰圆角方块 + 三条由长到短的浅色横线（与 assets/icon.ico 一致）。
