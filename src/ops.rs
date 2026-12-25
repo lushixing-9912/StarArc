@@ -1,8 +1,8 @@
 use crate::container::{self, ArchiveFormat, CreateOptions, Profile};
 use crate::formats::{self, ArchiveKind};
 use crate::util::{
-    extension_lower, parent_dir, resolve_split_input, safe_rel_path, single_stream_output_name,
-    split_part_base_name, temp_path_in, ProgressCtx,
+    extension_lower, merge_split_parts_ctx, parent_dir, resolve_split_input_ctx, safe_rel_path,
+    single_stream_output_name, split_part_base_name, temp_path_in, ProgressCtx, CANCEL_MSG,
 };
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -75,8 +75,7 @@ pub fn list_entries(
     password: Option<&str>,
     ctx: &ProgressCtx,
 ) -> Result<(ArchiveKind, Vec<EntryInfo>), String> {
-    let _ = ctx;
-    let (real, split_tmp) = resolve_split_input(path)?;
+    let (real, split_tmp) = resolve_split_input_ctx(path, ctx, 0.0, 0.05, "合并分卷")?;
     let password = password.filter(|p| !p.is_empty());
     let result = (|| -> Result<(ArchiveKind, Vec<EntryInfo>), String> {
         let kind = formats::detect_kind(&real)?;
@@ -575,6 +574,9 @@ pub fn repair_archive(
                         return Ok(format!("ZIP 修复完成：已读取全部条目并重建，输出 {}", output.display()));
                     }
                     Err(e) => {
+                        if ctx.is_cancelled() {
+                            return Err(CANCEL_MSG.to_string());
+                        }
                         if e.contains("密码") {
                             return Err(e);
                         }
@@ -641,6 +643,14 @@ pub fn verify_archive(
 
 /// 合并分卷归档：`input` 可以是 `.part001` 或原始归档名。
 pub fn merge_archive(input: &Path, output: &Path) -> Result<u64, String> {
+    merge_archive_with_ctx(input, output, &ProgressCtx::silent())
+}
+
+pub fn merge_archive_with_ctx(
+    input: &Path,
+    output: &Path,
+    ctx: &ProgressCtx,
+) -> Result<u64, String> {
     let _ = extension_lower(input);
-    crate::util::merge_split_parts(input, output)
+    merge_split_parts_ctx(input, output, ctx, 0.0, 1.0, "合并分卷")
 }

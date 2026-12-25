@@ -1,7 +1,8 @@
 use crate::container;
 use crate::util::{
     copy_stream, default_extract_dir, extension_lower, format_bytes, resolve_split_input,
-    safe_rel_path, single_stream_output_name, ExtractSummary, ProgressCtx, CANCEL_MSG,
+    resolve_split_input_ctx, safe_rel_path, single_stream_output_name, ExtractSummary,
+    ProgressCtx, CANCEL_MSG,
 };
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
@@ -639,7 +640,7 @@ pub fn extract_any_with_password(
     ctx: &ProgressCtx,
 ) -> Result<ExtractSummary, String> {
     ctx.report(0.0, "准备解压");
-    let (real, split_tmp) = resolve_split_input(path)?;
+    let (real, split_tmp) = resolve_split_input_ctx(path, ctx, 0.0, 0.04, "合并分卷")?;
     let password = password.filter(|p| !p.is_empty());
     let result = (|| -> Result<ExtractSummary, String> {
         let kind = detect_kind(&real)?;

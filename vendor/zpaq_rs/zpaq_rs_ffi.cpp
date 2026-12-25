@@ -154,6 +154,11 @@ size_t zpaq_last_error_len() { return g_last_error.size(); }
 
 void zpaq_set_last_error(const char* msg) { set_last_error(msg); }
 
+int zpaq_set_cancel_fn(libzpaq::zpaq_cancel_callback cb, void* ctx) {
+  libzpaq::set_cancel_callback(cb, ctx);
+  return 0;
+}
+
 // Copy error message into buf (not NUL-terminated unless space allows).
 // Returns number of bytes copied.
 size_t zpaq_last_error_copy(char* buf, size_t buf_len) {

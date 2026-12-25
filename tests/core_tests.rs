@@ -7,15 +7,17 @@ use stararc::container::{
 };
 use stararc::formats::{detect_kind, extract_any, ArchiveKind};
 use stararc::ops::{
-    edit_archive, list_entries, merge_archive, repair_archive, verify_archive, EditOptions,
+    edit_archive, list_entries, merge_archive, merge_archive_with_ctx, repair_archive,
+    verify_archive, EditOptions,
 };
-use stararc::util::{safe_rel_path, ProgressCtx, CANCEL_MSG};
+use stararc::util::{safe_rel_path, split_file_by_size_ctx, ProgressCtx, CANCEL_MSG};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 fn fresh_root(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("stararc-it-{}-{}", tag, std::process::id()));
@@ -683,6 +685,153 @@ fn encryption_split_edit_and_repair() {
     // 5) 分卷归档拒绝直接编辑
     let err = edit_archive(&first, &EditOptions::default(), &ProgressCtx::silent()).unwrap_err();
     assert!(err.contains("分卷归档不支持直接编辑"), "{err}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut out = vec![0u8; len];
+    for b in &mut out {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x & 0xff) as u8;
+    }
+    out
+}
+
+fn run_cancel_job<F>(threshold: f32, job: F) -> (Result<(), String>, Duration)
+where
+    F: FnOnce(ProgressCtx) -> Result<(), String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_cb = hit.clone();
+        let cb: Arc<dyn Fn(f32, String) + Send + Sync> = Arc::new(move |f, _| {
+            if f >= threshold && !hit_cb.swap(true, Ordering::SeqCst) {
+                cancel_cb.store(true, Ordering::SeqCst);
+            }
+        });
+        let ctx = ProgressCtx::new(Some(cb), Some(cancel));
+        let res = job(ctx);
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(Duration::from_secs(6)) {
+        Ok(res) => (res, started.elapsed()),
+        Err(_) => panic!("取消后超过 6 秒仍未返回，疑似卡死"),
+    }
+}
+
+#[test]
+fn cancel_during_pack_and_encode_is_prompt() {
+    let root = fresh_root("cancel-pack");
+    let input = root.join("data.bin");
+    write_file(&input, &pseudo_random_bytes(24 * 1024 * 1024, 0x5eed));
+
+    // 打包/拷贝阶段取消：这里曾因 Interrupted 被 io::copy 自动重试而永久卡死。
+    for (fmt, ext) in [
+        (ArchiveFormat::Star, "star"),
+        (ArchiveFormat::TarXz, "tar.xz"),
+        (ArchiveFormat::Zip, "zip"),
+    ] {
+        let out = root.join(format!("pack-{ext}"));
+        let inp = input.clone();
+        let (res, elapsed) = run_cancel_job(0.05, move |ctx| {
+            create_archive(&[inp], &out, fmt, Profile::Standard, &ctx).map(|_| ())
+        });
+        assert_eq!(res.unwrap_err(), CANCEL_MSG, "打包阶段取消 {fmt:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "打包阶段取消 {fmt:?} 耗时过长：{elapsed:?}"
+        );
+    }
+
+    // STAR 标准压缩阶段取消：旧实现要等当前大块压缩完成，曾阻塞十余秒。
+    let out = root.join("enc.star");
+    let inp = input.clone();
+    let (res, elapsed) = run_cancel_job(0.5, move |ctx| {
+        create_archive(&[inp], &out, ArchiveFormat::Star, Profile::Standard, &ctx).map(|_| ())
+    });
+    assert_eq!(res.unwrap_err(), CANCEL_MSG);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "STAR 标准压缩取消耗时过长：{elapsed:?}"
+    );
+
+    // ZIP 压缩阶段取消
+    let out = root.join("enc.zip");
+    let inp = input.clone();
+    let (res, elapsed) = run_cancel_job(0.5, move |ctx| {
+        create_archive(&[inp], &out, ArchiveFormat::Zip, Profile::Standard, &ctx).map(|_| ())
+    });
+    assert_eq!(res.unwrap_err(), CANCEL_MSG);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "ZIP 压缩取消耗时过长：{elapsed:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancel_during_zpaq_split_and_merge_is_prompt() {
+    let root = fresh_root("cancel-zpaq");
+    let small = root.join("small.bin");
+    write_file(&small, &pseudo_random_bytes(2 * 1024 * 1024, 0xabcd));
+    let out = root.join("extreme.star");
+    let inp = small.clone();
+    let (res, elapsed) = run_cancel_job(0.45, move |ctx| {
+        create_archive(&[inp], &out, ArchiveFormat::Star, Profile::Extreme, &ctx).map(|_| ())
+    });
+    assert_eq!(res.unwrap_err(), CANCEL_MSG);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "ZPAQ 阶段取消耗时过长：{elapsed:?}"
+    );
+
+    // 分卷生成阶段取消：已产生的 part 文件应清理干净
+    let split_dir = root.join("split");
+    fs::create_dir_all(&split_dir).unwrap();
+    let big = split_dir.join("big.bin");
+    write_file(&big, &pseudo_random_bytes(12 * 1024 * 1024, 0x1357));
+    let big_for_job = big.clone();
+    let (res, elapsed) = run_cancel_job(0.5, move |ctx| {
+        split_file_by_size_ctx(&big_for_job, 1024 * 1024, &ctx, 0.0, 1.0, "生成分卷").map(|_| ())
+    });
+    assert_eq!(res.unwrap_err(), CANCEL_MSG);
+    assert!(elapsed < Duration::from_secs(3), "分卷取消耗时过长：{elapsed:?}");
+    let leftover_parts: Vec<PathBuf> = fs::read_dir(&split_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().contains(".part"))
+        .collect();
+    assert!(leftover_parts.is_empty(), "取消后残留分卷：{leftover_parts:?}");
+
+    // 分卷合并阶段取消：旧实现完全没有取消检查；现在应快速返回并删除半成品
+    let parts = split_file_by_size_ctx(
+        &big,
+        3 * 1024 * 1024,
+        &ProgressCtx::silent(),
+        0.0,
+        1.0,
+        "生成分卷",
+    )
+    .unwrap();
+    assert!(parts.len() >= 4);
+    let first = parts[0].clone();
+    let merged = root.join("merged.bin");
+    let merged_check = merged.clone();
+    let (res, elapsed) = run_cancel_job(0.3, move |ctx| {
+        merge_archive_with_ctx(&first, &merged, &ctx).map(|_| ())
+    });
+    assert_eq!(res.unwrap_err(), CANCEL_MSG);
+    assert!(elapsed < Duration::from_secs(3), "合并取消耗时过长：{elapsed:?}");
+    assert!(!merged_check.exists(), "取消后残留半成品合并文件");
 
     let _ = fs::remove_dir_all(&root);
 }

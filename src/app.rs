@@ -4,8 +4,8 @@ use crate::formats::{
     ArchiveInfo,
 };
 use crate::ops::{
-    edit_archive, list_entries, merge_archive, repair_archive, verify_archive, EditOptions,
-    EntryInfo,
+    edit_archive, list_entries, merge_archive_with_ctx, repair_archive, verify_archive,
+    EditOptions, EntryInfo,
 };
 use crate::theme::{
     self, ACCENT, ACCENT_BORDER, ACCENT_HOVER, ACCENT_SOFT, BG, DANGER, DANGER_SOFT, LINE,
@@ -313,6 +313,8 @@ pub struct StarArcApp {
     screenshot_frames: u32,
     screenshot_settle: u32,
     screenshot_requested: bool,
+    test_cancel_at: Option<Instant>,
+    test_cancel_sent: bool,
     test_switch: Option<UiStyle>,
     test_switch_done: bool,
     test_switch_at: Option<f64>,
@@ -338,6 +340,7 @@ pub struct StarArcApp {
     was_maximized: bool,
     confirm_close: bool,
     exit_after_job: bool,
+    exit_requested_at: Option<Instant>,
     confirm_overwrite: Option<PathBuf>,
     help_open: bool,
     history: Vec<HistoryEntry>,
@@ -423,6 +426,8 @@ impl StarArcApp {
             screenshot_frames: 0,
             screenshot_settle: 0,
             screenshot_requested: false,
+            test_cancel_at: None,
+            test_cancel_sent: false,
             test_switch: std::env::var("STARARC_TEST_SWITCH").ok().and_then(|v| {
                 if v.eq_ignore_ascii_case("detailed") {
                     Some(UiStyle::Detailed)
@@ -456,6 +461,7 @@ impl StarArcApp {
             was_maximized: false,
             confirm_close: false,
             exit_after_job: false,
+            exit_requested_at: None,
             confirm_overwrite: None,
             help_open: std::env::var_os("STARARC_TEST_HELP").is_some(),
             history: load_history(),
@@ -1222,6 +1228,7 @@ impl StarArcApp {
         if confirm_exit {
             self.confirm_close = false;
             self.exit_after_job = true;
+            self.exit_requested_at = Some(Instant::now());
             if let Some(job) = &self.job {
                 job.cancel.store(true, Ordering::Relaxed);
             }
@@ -1755,10 +1762,18 @@ impl StarArcApp {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let ctx2 = ctx.clone();
+        let cancel2 = cancel.clone();
+        let tx2 = tx.clone();
+        let cb: Arc<dyn Fn(f32, String) + Send + Sync> = Arc::new(move |f, s| {
+            let _ = tx2.send(WorkerMsg::Progress(f, s));
+            ctx2.request_repaint();
+        });
+        let ctx3 = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("stararc-merge".into())
             .spawn(move || {
-                let res = merge_archive(&input, &output).map(|size| JobDone {
+                let progress = ProgressCtx::new(Some(cb), Some(cancel2));
+                let res = merge_archive_with_ctx(&input, &output, &progress).map(|size| JobDone {
                     message: format!(
                         "分卷合并完成：{}（{}）",
                         output.file_name().and_then(|n| n.to_str()).unwrap_or("归档"),
@@ -1767,7 +1782,7 @@ impl StarArcApp {
                     output,
                 });
                 let _ = tx.send(WorkerMsg::Done(res));
-                ctx2.request_repaint();
+                ctx3.request_repaint();
             });
         match spawned {
             Ok(_) => {
@@ -3833,6 +3848,24 @@ impl eframe::App for StarArcApp {
                 }
             }
         }
+        if self.job.is_some() && !self.test_cancel_sent {
+            if let Ok(ms_text) = std::env::var("STARARC_TEST_CANCEL_MS") {
+                let ms = ms_text.parse::<u64>().unwrap_or(0);
+                let started = *self.test_cancel_at.get_or_insert_with(Instant::now);
+                if started.elapsed() >= Duration::from_millis(ms) {
+                    if let Some(job) = &self.job {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                    self.test_cancel_sent = true;
+                    if std::env::var("STARARC_TEST_EXIT_AFTER_CANCEL").is_ok() {
+                        self.exit_after_job = true;
+                        self.exit_requested_at = Some(Instant::now());
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(20));
+                }
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && self.is_busy()
             && !self.exit_after_job
@@ -3842,7 +3875,20 @@ impl eframe::App for StarArcApp {
         }
         if self.exit_after_job && !self.is_busy() {
             self.exit_after_job = false;
+            self.exit_requested_at = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.exit_after_job && self.is_busy() {
+            // 取消请求已发出，但底层第三方解码器可能仍需收尾：给 1.5 秒体面退出窗口，
+            // 超时后直接关闭窗口，绝不让“取消任务并退出”卡死。
+            let waited = self
+                .exit_requested_at
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
+            if waited >= Duration::from_millis(1500) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw

@@ -59,6 +59,10 @@ pub type WriteFn =
 unsafe extern "C" {
     // Error channel
     pub fn zpaq_clear_last_error();
+    pub fn zpaq_set_cancel_fn(
+        cb: Option<unsafe extern "C" fn(ctx: *mut c_void) -> c_int>,
+        ctx: *mut c_void,
+    ) -> c_int;
     pub fn zpaq_last_error_ptr() -> *const c_char;
     pub fn zpaq_last_error_len() -> usize;
     pub fn zpaq_last_error_copy(buf: *mut c_char, buf_len: usize) -> usize;

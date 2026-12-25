@@ -39,6 +39,10 @@ impl ProgressCtx {
             .unwrap_or(false)
     }
 
+    pub fn cancel_ref(&self) -> Option<&AtomicBool> {
+        self.cancel.as_deref()
+    }
+
     pub fn check_cancel(&self) -> Result<(), String> {
         if self.is_cancelled() {
             Err(CANCEL_MSG.to_string())
@@ -272,6 +276,24 @@ pub fn extension_lower(path: &Path) -> String {
 
 /// 把文件按固定大小切分为 `name.part001`、`name.part002`…
 pub fn split_file_by_size(path: &Path, part_size: u64) -> Result<Vec<PathBuf>, String> {
+    split_file_by_size_ctx(
+        path,
+        part_size,
+        &ProgressCtx::silent(),
+        0.0,
+        1.0,
+        "生成分卷",
+    )
+}
+
+pub fn split_file_by_size_ctx(
+    path: &Path,
+    part_size: u64,
+    ctx: &ProgressCtx,
+    start: f32,
+    end: f32,
+    stage: &str,
+) -> Result<Vec<PathBuf>, String> {
     if part_size == 0 {
         return Err("分卷大小必须大于 0".into());
     }
@@ -285,41 +307,61 @@ pub fn split_file_by_size(path: &Path, part_size: u64) -> Result<Vec<PathBuf>, S
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "无法获取输出文件名".to_string())?;
-    let mut input = BufReader::new(File::open(path).map_err(|e| format!("打开待分卷文件失败：{e}"))?);
-    let mut parts = Vec::new();
-    let mut idx = 1usize;
-    let mut remaining = total;
-    let mut buf = vec![0u8; 128 * 1024];
-    if total == 0 {
-        let p = parent.join(format!("{name}.part001"));
-        File::create(&p).map_err(|e| format!("创建分卷失败：{e}"))?;
-        parts.push(p);
-        return Ok(parts);
-    }
-    while remaining > 0 {
-        let part_path = parent.join(format!("{name}.part{idx:03}"));
-        let mut out = BufWriter::new(
-            File::create(&part_path).map_err(|e| format!("创建分卷 {} 失败：{e}", part_path.display()))?,
-        );
-        let mut part_left = part_size.min(remaining);
-        while part_left > 0 {
-            let want = part_left.min(buf.len() as u64) as usize;
-            let n = input
-                .read(&mut buf[..want])
-                .map_err(|e| format!("读取待分卷文件失败：{e}"))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])
-                .map_err(|e| format!("写入分卷失败：{e}"))?;
-            part_left -= n as u64;
-            remaining -= n as u64;
+    let mut created: Vec<PathBuf> = Vec::new();
+    let res = (|| -> Result<Vec<PathBuf>, String> {
+        ctx.check_cancel()?;
+        let mut input =
+            BufReader::new(File::open(path).map_err(|e| format!("打开待分卷文件失败：{e}"))?);
+        let mut parts = Vec::new();
+        let mut idx = 1usize;
+        let mut remaining = total;
+        let mut buf = vec![0u8; 128 * 1024];
+        if total == 0 {
+            let p = parent.join(format!("{name}.part001"));
+            File::create(&p).map_err(|e| format!("创建分卷失败：{e}"))?;
+            created.push(p.clone());
+            parts.push(p);
+            ctx.report(end, stage);
+            return Ok(parts);
         }
-        out.flush().map_err(|e| format!("刷新分卷失败：{e}"))?;
-        parts.push(part_path);
-        idx += 1;
+        while remaining > 0 {
+            ctx.check_cancel()?;
+            let part_path = parent.join(format!("{name}.part{idx:03}"));
+            let mut out = BufWriter::new(
+                File::create(&part_path)
+                    .map_err(|e| format!("创建分卷 {} 失败：{e}", part_path.display()))?,
+            );
+            created.push(part_path.clone());
+            let mut part_left = part_size.min(remaining);
+            while part_left > 0 {
+                ctx.check_cancel()?;
+                let want = part_left.min(buf.len() as u64) as usize;
+                let n = input
+                    .read(&mut buf[..want])
+                    .map_err(|e| format!("读取待分卷文件失败：{e}"))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("写入分卷失败：{e}"))?;
+                part_left -= n as u64;
+                remaining -= n as u64;
+                let f = ((total - remaining) as f32 / total as f32).clamp(0.0, 1.0);
+                ctx.report(start + (end - start) * f, stage);
+            }
+            out.flush().map_err(|e| format!("刷新分卷失败：{e}"))?;
+            parts.push(part_path);
+            idx += 1;
+        }
+        ctx.report(end, stage);
+        Ok(parts)
+    })();
+    if res.is_err() {
+        for p in &created {
+            remove_quiet(p);
+        }
     }
-    Ok(parts)
+    res
 }
 
 pub fn split_part_base_name(name: &str) -> Option<String> {
@@ -360,43 +402,110 @@ pub fn list_split_parts(path: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 pub fn join_split_parts(parts: &[PathBuf], output: &Path) -> Result<u64, String> {
+    join_split_parts_ctx(
+        parts,
+        output,
+        &ProgressCtx::silent(),
+        0.0,
+        1.0,
+        "合并分卷",
+    )
+}
+
+pub fn join_split_parts_ctx(
+    parts: &[PathBuf],
+    output: &Path,
+    ctx: &ProgressCtx,
+    start: f32,
+    end: f32,
+    stage: &str,
+) -> Result<u64, String> {
     if parts.is_empty() {
         return Err("没有可合并的分卷".into());
     }
-    let parent = parent_dir(output);
-    fs::create_dir_all(&parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
-    let mut out = BufWriter::new(
-        File::create(output).map_err(|e| format!("创建合并文件失败：{e}"))?,
-    );
-    let mut total = 0u64;
-    let mut buf = vec![0u8; 256 * 1024];
-    for part in parts {
-        let mut input =
-            BufReader::new(File::open(part).map_err(|e| format!("打开分卷 {} 失败：{e}", part.display()))?);
-        loop {
-            let n = input
-                .read(&mut buf)
-                .map_err(|e| format!("读取分卷 {} 失败：{e}", part.display()))?;
-            if n == 0 {
-                break;
+    let total_size: u64 = parts
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    let mut created = false;
+    let res = (|| -> Result<u64, String> {
+        ctx.check_cancel()?;
+        let parent = parent_dir(output);
+        fs::create_dir_all(&parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
+        let file = File::create(output).map_err(|e| format!("创建合并文件失败：{e}"))?;
+        created = true;
+        let mut out = BufWriter::new(file);
+        let mut total = 0u64;
+        let mut buf = vec![0u8; 256 * 1024];
+        for part in parts {
+            ctx.check_cancel()?;
+            let mut input = BufReader::new(
+                File::open(part)
+                    .map_err(|e| format!("打开分卷 {} 失败：{e}", part.display()))?,
+            );
+            loop {
+                ctx.check_cancel()?;
+                let n = input
+                    .read(&mut buf)
+                    .map_err(|e| format!("读取分卷 {} 失败：{e}", part.display()))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("写入合并文件失败：{e}"))?;
+                total += n as u64;
+                if total_size > 0 {
+                    let f = (total as f32 / total_size as f32).clamp(0.0, 1.0);
+                    ctx.report(start + (end - start) * f, stage);
+                }
             }
-            out.write_all(&buf[..n])
-                .map_err(|e| format!("写入合并文件失败：{e}"))?;
-            total += n as u64;
         }
+        out.flush().map_err(|e| format!("刷新合并文件失败：{e}"))?;
+        ctx.report(end, stage);
+        Ok(total)
+    })();
+    if res.is_err() && created {
+        remove_quiet(output);
     }
-    out.flush().map_err(|e| format!("刷新合并文件失败：{e}"))?;
-    Ok(total)
+    res
 }
 
 pub fn merge_split_parts(input: &Path, output: &Path) -> Result<u64, String> {
+    merge_split_parts_ctx(
+        input,
+        output,
+        &ProgressCtx::silent(),
+        0.0,
+        1.0,
+        "合并分卷",
+    )
+}
+
+pub fn merge_split_parts_ctx(
+    input: &Path,
+    output: &Path,
+    ctx: &ProgressCtx,
+    start: f32,
+    end: f32,
+    stage: &str,
+) -> Result<u64, String> {
     let parts = list_split_parts(input)?;
-    join_split_parts(&parts, output)
+    join_split_parts_ctx(&parts, output, ctx, start, end, stage)
 }
 
 /// 若输入为分卷（或原始文件不存在但存在同名 `.part001`），合并到临时文件后返回临时路径；
 /// 否则返回原路径。调用方需要在 `Some(temp)` 时清理临时文件。
 pub fn resolve_split_input(path: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
+    resolve_split_input_ctx(path, &ProgressCtx::silent(), 0.0, 1.0, "合并分卷")
+}
+
+pub fn resolve_split_input_ctx(
+    path: &Path,
+    ctx: &ProgressCtx,
+    start: f32,
+    end: f32,
+    stage: &str,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let is_part = split_part_base_name(fname).is_some();
     if path.is_file() && !is_part {
@@ -409,7 +518,10 @@ pub fn resolve_split_input(path: &Path) -> Result<(PathBuf, Option<PathBuf>), St
         if first.is_file() {
             let parts = list_split_parts(path)?;
             let tmp = temp_path_in(&std::env::temp_dir(), "stararc-join");
-            join_split_parts(&parts, &tmp)?;
+            if let Err(e) = join_split_parts_ctx(&parts, &tmp, ctx, start, end, stage) {
+                remove_quiet(&tmp);
+                return Err(e);
+            }
             return Ok((tmp.clone(), Some(tmp)));
         }
     }

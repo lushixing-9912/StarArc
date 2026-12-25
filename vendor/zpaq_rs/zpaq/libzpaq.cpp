@@ -44,6 +44,18 @@ See libzpaq.h for additional documentation.
 
 namespace libzpaq {
 
+static thread_local zpaq_cancel_callback g_cancel_callback = nullptr;
+static thread_local void* g_cancel_ctx = nullptr;
+
+void set_cancel_callback(zpaq_cancel_callback cb, void* ctx) {
+  g_cancel_callback = cb;
+  g_cancel_ctx = ctx;
+}
+
+static inline void check_cancelled() {
+  if (g_cancel_callback && g_cancel_callback(g_cancel_ctx)) error("cancelled");
+}
+
 // Read 16 bit little-endian number
 int toU16(const char* p) {
   return (p[0]&255)+256*(p[1]&255);
@@ -2335,9 +2347,11 @@ bool Decompresser::decompress(int n) {
     pp.write(dec.decompress());
 
   // Decompress n bytes, or all if n < 0
+  int cancel_tick=0;
   while (n) {
     int c=dec.decompress();
     pp.write(c);
+    if (((++cancel_tick)&1023)==0) check_cancelled();
     if (c==-1) {
       state=SEGEND;
       return false;
@@ -2937,7 +2951,9 @@ bool Compressor::compress(int n) {
 
   const int BUFSIZE=1<<14;
   char buf[BUFSIZE];  // input buffer
+  int cancel_tick=0;
   while (n) {
+    check_cancelled();
     int nbuf=BUFSIZE;  // bytes read into buf
     if (n>=0 && n<nbuf) nbuf=n;
     int nr=in->read(buf, nbuf);
@@ -2947,6 +2963,7 @@ bool Compressor::compress(int n) {
     for (int i=0; i<nr; ++i) {
       int ch=U8(buf[i]);
       enc.compress(ch);
+      if (((++cancel_tick)&1023)==0) check_cancelled();
       if (verify) {
         if (pz.hend) pz.run(ch);
         else sha1.put(ch);

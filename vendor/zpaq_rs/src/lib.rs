@@ -64,9 +64,10 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Convenience alias for `std::result::Result<T, ZpaqError>`.
@@ -1253,6 +1254,66 @@ pub fn compress_stream<R: Read + Send, W: Write + Send>(
     filename: Option<&str>,
     comment: Option<&str>,
 ) -> Result<()> {
+    compress_stream_impl(reader, writer, method, filename, comment, None)
+}
+
+/// Like [`compress_stream`], but checks `cancel` from inside libzpaq's inner
+/// compression loops so long ZPAQ blocks can be interrupted promptly.
+pub fn compress_stream_with_cancel<R: Read + Send, W: Write + Send>(
+    reader: R,
+    writer: W,
+    method: &str,
+    filename: Option<&str>,
+    comment: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    compress_stream_impl(reader, writer, method, filename, comment, Some(cancel))
+}
+
+unsafe extern "C" fn cancel_cb(ctx: *mut c_void) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let flag = unsafe { &*(ctx as *const AtomicBool) };
+    if flag.load(Ordering::Relaxed) {
+        1
+    } else {
+        0
+    }
+}
+
+struct CancelCallbackGuard;
+
+impl CancelCallbackGuard {
+    fn install(cancel: Option<&AtomicBool>) -> Self {
+        match cancel {
+            Some(flag) => unsafe {
+                sys::zpaq_set_cancel_fn(Some(cancel_cb), flag as *const AtomicBool as *mut c_void);
+            },
+            None => unsafe {
+                sys::zpaq_set_cancel_fn(None, ptr::null_mut());
+            },
+        }
+        Self
+    }
+}
+
+impl Drop for CancelCallbackGuard {
+    fn drop(&mut self) {
+        unsafe {
+            sys::zpaq_set_cancel_fn(None, ptr::null_mut());
+        }
+    }
+}
+
+fn compress_stream_impl<R: Read + Send, W: Write + Send>(
+    reader: R,
+    writer: W,
+    method: &str,
+    filename: Option<&str>,
+    comment: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     clear_last_error();
     let method_c = CString::new(method).map_err(|_| ZpaqError::NulInString)?;
     let filename_c = match filename {
@@ -1266,6 +1327,7 @@ pub fn compress_stream<R: Read + Send, W: Write + Send>(
 
     let reader = FfiReader::new(reader)?;
     let writer = FfiWriter::new(writer)?;
+    let _cancel_guard = CancelCallbackGuard::install(cancel);
 
     let rc = unsafe {
         sys::zpaq_compress(
@@ -1302,9 +1364,28 @@ pub fn compress_stream<R: Read + Send, W: Write + Send>(
 /// assert_eq!(out, b"hello");
 /// ```
 pub fn decompress_stream<R: Read + Send, W: Write + Send>(reader: R, writer: W) -> Result<()> {
+    decompress_stream_impl(reader, writer, None)
+}
+
+/// Like [`decompress_stream`], but supports prompt cancellation from inside
+/// libzpaq's decompression loop.
+pub fn decompress_stream_with_cancel<R: Read + Send, W: Write + Send>(
+    reader: R,
+    writer: W,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    decompress_stream_impl(reader, writer, Some(cancel))
+}
+
+fn decompress_stream_impl<R: Read + Send, W: Write + Send>(
+    reader: R,
+    writer: W,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     clear_last_error();
     let reader = FfiReader::new(reader)?;
     let writer = FfiWriter::new(writer)?;
+    let _cancel_guard = CancelCallbackGuard::install(cancel);
     let rc = unsafe { sys::zpaq_decompress(reader.raw, writer.raw) };
     if rc == 0 {
         Ok(())

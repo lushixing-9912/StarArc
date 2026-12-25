@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::UNIX_EPOCH;
 use xz2::read::XzDecoder;
-use xz2::stream::{Check, Filters, LzmaOptions, MtStreamBuilder};
-use xz2::write::XzEncoder;
+use xz2::stream::{Action, Check, Filters, LzmaOptions, MtStreamBuilder, Status, Stream};
 
 pub const MAGIC: &[u8; 8] = b"STARARC1";
 pub const FORMAT_NAME: &str = "stararc";
@@ -418,7 +418,8 @@ struct ProgressRead<R> {
 impl<R: Read> Read for ProgressRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.ctx.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCEL_MSG));
+            // 不能用 Interrupted：tar/zip 等标准库 io::copy 会自动重试 Interrupted，导致取消时死循环。
+            return Err(io::Error::new(io::ErrorKind::Other, CANCEL_MSG));
         }
         let n = self.inner.read(buf)?;
         if n > 0 {
@@ -446,7 +447,7 @@ struct CountingWriter<W: Write> {
 impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.ctx.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCEL_MSG));
+            return Err(io::Error::new(io::ErrorKind::Other, CANCEL_MSG));
         }
         let n = self.inner.write(buf)?;
         if n > 0 {
@@ -779,13 +780,262 @@ fn build_recovery(
     })
 }
 
-fn effective_dict_mb(opts: &CreateOptions, threads: u32) -> u32 {
-    let mut dict = DEFAULT_DICT_MB;
-    if let Some(limit) = opts.memory_limit_mb {
-        let per_thread = limit / (threads.max(1) * 4).max(1);
-        dict = dict.min(per_thread.max(1));
+#[cfg(windows)]
+fn total_ram_mb() -> u64 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
     }
-    dict.max(1)
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ull_total_phys > 0 {
+        (status.ull_total_phys / (1024 * 1024)).max(512)
+    } else {
+        8192
+    }
+}
+
+#[cfg(not(windows))]
+fn total_ram_mb() -> u64 {
+    8192
+}
+
+fn xz_memory_budget_mb(opts: &CreateOptions) -> u64 {
+    let total = total_ram_mb();
+    let auto = (total / 3).clamp(768, 2048);
+    match opts.memory_limit_mb {
+        Some(limit) => (limit as u64).min((total * 2 / 3).max(1024)).max(128),
+        None => auto,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct XzEncodePlan {
+    preset: u32,
+    dict_mb: u32,
+    threads: u32,
+    block_bytes: u64,
+    single_thread: bool,
+    bcj_x86: bool,
+}
+
+fn xz_filters(plan: &XzEncodePlan) -> Result<Filters, String> {
+    let mut lzma = LzmaOptions::new_preset(plan.preset)
+        .map_err(|e| format!("初始化 LZMA2 参数失败：{e}"))?;
+    lzma.dict_size(plan.dict_mb.saturating_mul(1024 * 1024).max(4096));
+    let mut filters = Filters::new();
+    if plan.bcj_x86 {
+        filters.x86();
+    }
+    filters.lzma2(&lzma);
+    Ok(filters)
+}
+
+fn xz_mt_memusage(plan: &XzEncodePlan, threads: u32) -> u64 {
+    let mut lzma = match LzmaOptions::new_preset(plan.preset) {
+        Ok(o) => o,
+        Err(_) => return u64::MAX,
+    };
+    lzma.dict_size(plan.dict_mb.saturating_mul(1024 * 1024).max(4096));
+    let mut filters = Filters::new();
+    if plan.bcj_x86 {
+        filters.x86();
+    }
+    filters.lzma2(&lzma);
+    let mut builder = MtStreamBuilder::new();
+    builder
+        .threads(threads.max(1))
+        .filters(filters)
+        .check(Check::Crc64);
+    if plan.block_bytes > 0 {
+        builder.block_size(plan.block_bytes);
+    }
+    builder.memusage()
+}
+
+/// 根据内存预算选择 XZ/LZMA2 参数。标准档用多线程 + 小块（取消后最多等当前 16MB 小块）；
+/// 极限档用单线程完整字典流，取消时无需等待任何后台压缩线程。
+fn plan_xz(
+    opts: &CreateOptions,
+    profile: Profile,
+    desired_dict_mb: u32,
+    bcj_x86: bool,
+    allow_mt: bool,
+) -> XzEncodePlan {
+    let preset = match profile {
+        Profile::Standard => 6u32,
+        Profile::Extreme => 9u32 | 0x8000_0000,
+        Profile::Store => 0u32,
+    };
+    let budget_mb = xz_memory_budget_mb(opts);
+    let budget_bytes = budget_mb.saturating_mul(1024 * 1024);
+    let mut dict_mb = desired_dict_mb.max(1);
+    if opts.memory_limit_mb.is_some() {
+        let max_dict = (budget_mb / 14).max(1) as u32;
+        dict_mb = dict_mb.min(max_dict).max(1);
+    }
+    let force_single = !allow_mt || preset == 0 || (preset & 0x8000_0000) != 0;
+    if force_single {
+        while dict_mb > 1 && (dict_mb as u64) * 14 * 1024 * 1024 > budget_bytes {
+            dict_mb = (dict_mb / 2).max(1);
+        }
+        return XzEncodePlan {
+            preset,
+            dict_mb,
+            threads: 1,
+            block_bytes: 0,
+            single_thread: true,
+            bcj_x86,
+        };
+    }
+    let block_bytes = 16u64.min(dict_mb as u64).max(1) * 1024 * 1024;
+    let max_threads = if opts.threads > 0 {
+        opts.threads.clamp(1, 32)
+    } else {
+        opts.effective_threads()
+    };
+    let mut threads = max_threads.max(1);
+    loop {
+        if threads <= 1 {
+            while dict_mb > 1 && (dict_mb as u64) * 14 * 1024 * 1024 > budget_bytes {
+                dict_mb = (dict_mb / 2).max(1);
+            }
+            return XzEncodePlan {
+                preset,
+                dict_mb,
+                threads: 1,
+                block_bytes: 0,
+                single_thread: true,
+                bcj_x86,
+            };
+        }
+        let probe = XzEncodePlan {
+            preset,
+            dict_mb,
+            threads,
+            block_bytes,
+            single_thread: false,
+            bcj_x86,
+        };
+        if xz_mt_memusage(&probe, threads) <= budget_bytes {
+            return probe;
+        }
+        threads -= 1;
+    }
+}
+
+fn encode_xz_reader(
+    reader: &mut dyn Read,
+    out_path: &Path,
+    total: u64,
+    plan: &XzEncodePlan,
+    ctx: &ProgressCtx,
+    start: f32,
+    end: f32,
+    stage: &str,
+) -> Result<u64, String> {
+    let filters = xz_filters(plan)?;
+    let mut stream = if plan.single_thread {
+        Stream::new_stream_encoder(&filters, Check::Crc64)
+            .map_err(|e| format!("初始化 LZMA2 失败：{e}"))?
+    } else {
+        let mut builder = MtStreamBuilder::new();
+        builder
+            .threads(plan.threads.max(1))
+            .filters(filters)
+            .check(Check::Crc64)
+            .block_size(plan.block_bytes.max(1 << 20))
+            .timeout_ms(20);
+        builder
+            .encoder()
+            .map_err(|e| format!("初始化多线程 LZMA2 失败：{e}"))?
+    };
+    let file = File::create(out_path).map_err(|e| format!("创建临时压缩数据失败：{e}"))?;
+    let mut writer = BufWriter::new(file);
+    let mut inbuf = vec![0u8; 256 * 1024];
+    let mut outbuf = vec![0u8; 256 * 1024];
+    let mut in_len = 0usize;
+    let mut in_pos = 0usize;
+    let mut eof = false;
+    let mut last_pct = -1i32;
+    loop {
+        ctx.check_cancel()?;
+        if !eof && in_pos >= in_len {
+            let n = reader
+                .read(&mut inbuf)
+                .map_err(|e| format!("{stage}读取失败：{e}"))?;
+            if n == 0 {
+                eof = true;
+            } else {
+                in_len = n;
+                in_pos = 0;
+            }
+        }
+        let finishing = eof && in_pos >= in_len;
+        let action = if finishing {
+            Action::Finish
+        } else {
+            Action::Run
+        };
+        let input: &[u8] = if finishing {
+            &[]
+        } else {
+            &inbuf[in_pos..in_len]
+        };
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let status = stream
+            .process(input, &mut outbuf, action)
+            .map_err(|e| format!("{stage}失败：{e}"))?;
+        in_pos += (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        if produced > 0 {
+            writer
+                .write_all(&outbuf[..produced])
+                .map_err(|e| format!("{stage}写入失败：{e}"))?;
+        }
+        if total > 0 {
+            let f = (stream.total_in() as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            let pct = (f * 100.0) as i32;
+            if pct != last_pct {
+                last_pct = pct;
+                ctx.report(start + (end - start) * f, stage);
+            }
+        }
+        match status {
+            Status::StreamEnd => break,
+            Status::Ok => {}
+            other => return Err(format!("{stage}未完成（{:?}）", other)),
+        }
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("刷新 {stage} 失败：{e}"))?;
+    ctx.report(end, stage);
+    Ok(fs::metadata(out_path)
+        .map_err(|e| format!("读取临时压缩数据失败：{e}"))?
+        .len())
 }
 
 fn hash_file_with_progress(
@@ -1046,49 +1296,22 @@ fn encode_store(
 fn encode_lzma2(
     tar_path: &Path,
     out_path: &Path,
-    bcj_x86: bool,
-    dict_mb: u32,
-    threads: u32,
+    plan: &XzEncodePlan,
     ctx: &ProgressCtx,
     start: f32,
     end: f32,
 ) -> Result<u64, String> {
-    let mut opts = LzmaOptions::new_preset(9 | 0x8000_0000)
-        .map_err(|e| format!("初始化 LZMA2 参数失败：{e}"))?;
-    opts.dict_size(dict_mb.saturating_mul(1024 * 1024));
-    let mut filters = Filters::new();
-    if bcj_x86 {
-        filters.x86();
-    }
-    filters.lzma2(&opts);
-    let mut builder = MtStreamBuilder::new();
-    builder
-        .threads(threads.max(1))
-        .filters(filters)
-        .check(Check::Crc64);
-    let stream = builder
-        .encoder()
-        .map_err(|e| format!("初始化多线程 LZMA2 失败：{e}"))?;
-    let writer = BufWriter::new(
-        File::create(out_path).map_err(|e| format!("创建临时压缩数据失败：{e}"))?,
-    );
-    let mut encoder = XzEncoder::new_stream(writer, stream);
     let total = fs::metadata(tar_path)
         .map_err(|e| format!("读取 tar 大小失败：{e}"))?
         .len();
     let mut reader =
         BufReader::new(File::open(tar_path).map_err(|e| format!("打开 tar 失败：{e}"))?);
-    let stage = if bcj_x86 { "BCJ + LZMA2 压缩" } else { "LZMA2 压缩" };
-    copy_stream(&mut reader, &mut encoder, total, ctx, start, end, stage)?;
-    let mut inner = encoder
-        .finish()
-        .map_err(|e| format!("完成 LZMA2 压缩失败：{e}"))?;
-    inner
-        .flush()
-        .map_err(|e| format!("刷新 LZMA2 数据失败：{e}"))?;
-    Ok(fs::metadata(out_path)
-        .map_err(|e| format!("读取临时压缩数据失败：{e}"))?
-        .len())
+    let stage = if plan.bcj_x86 {
+        "BCJ + LZMA2 压缩"
+    } else {
+        "LZMA2 压缩"
+    };
+    encode_xz_reader(&mut reader, out_path, total, plan, ctx, start, end, stage)
 }
 
 fn encode_zpaq(
@@ -1098,6 +1321,7 @@ fn encode_zpaq(
     start: f32,
     end: f32,
 ) -> Result<u64, String> {
+    static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
     let total = fs::metadata(tar_path)
         .map_err(|e| format!("读取 tar 大小失败：{e}"))?
         .len();
@@ -1113,7 +1337,8 @@ fn encode_zpaq(
     };
     let out = File::create(out_path).map_err(|e| format!("创建临时 ZPAQ 数据失败：{e}"))?;
     let mut writer = BufWriter::new(out);
-    let res = zpaq_rs::compress_stream(reader, &mut writer, "5", None, None);
+    let cancel = ctx.cancel_ref().unwrap_or(&NEVER_CANCEL);
+    let res = zpaq_rs::compress_stream_with_cancel(reader, &mut writer, "5", None, None, cancel);
     if ctx.is_cancelled() {
         return Err(CANCEL_MSG.to_string());
     }
@@ -1160,11 +1385,16 @@ pub fn create_star_opts(
         ctx.report(0.0, "正在收集文件");
         let (entries, tar_size) = build_tar(inputs, &tar_path, ctx, 0.01, 0.08)?;
         let sha256 = hash_file_with_progress(&tar_path, ctx, 0.08, 0.14, "校验数据")?;
-        let threads = opts.effective_threads();
+        let std_dict_mb = if profile == Profile::Extreme {
+            DEFAULT_DICT_MB
+        } else {
+            32
+        };
+        let std_plan = plan_xz(opts, profile, std_dict_mb, true, true);
         let dict_mb = if profile == Profile::Store {
             0
         } else {
-            effective_dict_mb(opts, threads)
+            std_plan.dict_mb
         };
 
         ctx.report(0.14, "开始压缩");
@@ -1177,9 +1407,7 @@ pub fn create_star_opts(
                 let size = encode_lzma2(
                     &tar_path,
                     &payload_std,
-                    true,
-                    dict_mb,
-                    threads,
+                    &std_plan,
                     ctx,
                     0.14,
                     0.86,
@@ -1191,9 +1419,7 @@ pub fn create_star_opts(
                     let size = encode_lzma2(
                         &tar_path,
                         &payload_std,
-                        true,
-                        dict_mb,
-                        threads,
+                        &std_plan,
                         ctx,
                         0.14,
                         0.84,
@@ -1203,9 +1429,7 @@ pub fn create_star_opts(
                     let std_size = encode_lzma2(
                         &tar_path,
                         &payload_std,
-                        true,
-                        dict_mb,
-                        threads,
+                        &std_plan,
                         ctx,
                         0.14,
                         0.40,
@@ -1608,21 +1832,18 @@ fn create_tar_family(
                 inner.flush().map_err(|e| format!("刷新 TAR.BZ2 失败：{e}"))?;
             }
             ArchiveFormat::TarXz => {
-                let f = BufWriter::new(
-                    File::create(&out_tmp).map_err(|e| format!("创建 TAR.XZ 失败：{e}"))?,
-                );
-                let mut builder = MtStreamBuilder::new();
-                builder
-                    .threads(threads.max(1))
-                    .preset(level)
-                    .check(Check::Crc64);
-                let stream = builder
-                    .encoder()
-                    .map_err(|e| format!("初始化 TAR.XZ 多线程失败：{e}"))?;
-                let mut enc = xz2::write::XzEncoder::new_stream(f, stream);
-                copy_stream(&mut reader, &mut enc, total, ctx, 0.35, 0.98, "压缩 TAR.XZ")?;
-                let mut inner = enc.finish().map_err(|e| format!("完成 TAR.XZ 失败：{e}"))?;
-                inner.flush().map_err(|e| format!("刷新 TAR.XZ 失败：{e}"))?;
+                let desired_dict = if profile == Profile::Extreme { 64 } else { 32 };
+                let plan = plan_xz(opts, profile, desired_dict, false, true);
+                encode_xz_reader(
+                    &mut reader,
+                    &out_tmp,
+                    total,
+                    &plan,
+                    ctx,
+                    0.35,
+                    0.98,
+                    "压缩 TAR.XZ",
+                )?;
             }
             ArchiveFormat::TarZst => {
                 let f = BufWriter::new(
@@ -1726,19 +1947,18 @@ fn create_single_stream(
                 "bzip2"
             }
             ArchiveFormat::Xz => {
-                let f = BufWriter::new(
-                    File::create(&out_tmp).map_err(|e| format!("创建 XZ 失败：{e}"))?,
-                );
-                let threads = opts.effective_threads();
-                let mut builder = MtStreamBuilder::new();
-                builder.threads(threads.max(1)).preset(level).check(Check::Crc64);
-                let stream = builder
-                    .encoder()
-                    .map_err(|e| format!("初始化 XZ 多线程失败：{e}"))?;
-                let mut enc = xz2::write::XzEncoder::new_stream(f, stream);
-                copy_stream(&mut reader, &mut enc, total, ctx, 0.02, 0.98, "压缩 XZ")?;
-                let mut inner = enc.finish().map_err(|e| format!("完成 XZ 失败：{e}"))?;
-                inner.flush().map_err(|e| format!("刷新 XZ 失败：{e}"))?;
+                let desired_dict = if profile == Profile::Extreme { 64 } else { 32 };
+                let plan = plan_xz(opts, profile, desired_dict, false, true);
+                encode_xz_reader(
+                    &mut reader,
+                    &out_tmp,
+                    total,
+                    &plan,
+                    ctx,
+                    0.02,
+                    0.98,
+                    "压缩 XZ",
+                )?;
                 "xz"
             }
             ArchiveFormat::Zstd => {
@@ -1816,7 +2036,20 @@ pub fn create_archive_opts(
     };
     if opts.split_bytes > 0 {
         let single = result.output.clone();
-        let parts = crate::util::split_file_by_size(&single, opts.split_bytes)?;
+        let parts = match crate::util::split_file_by_size_ctx(
+            &single,
+            opts.split_bytes,
+            ctx,
+            0.98,
+            0.995,
+            "生成分卷",
+        ) {
+            Ok(parts) => parts,
+            Err(e) => {
+                remove_quiet(&single);
+                return Err(e);
+            }
+        };
         let _ = fs::remove_file(&single);
         let first = parts
             .first()
@@ -2008,14 +2241,17 @@ fn decompress_payload(
             )?;
         }
         ("zpaq5", None) => {
+            static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
             let reader = BufReader::new(file.take(header.payload_size));
-            let res = zpaq_rs::decompress_stream(reader, &mut cw);
+            let cancel = ctx.cancel_ref().unwrap_or(&NEVER_CANCEL);
+            let res = zpaq_rs::decompress_stream_with_cancel(reader, &mut cw, cancel);
             if ctx.is_cancelled() {
                 return Err(CANCEL_MSG.to_string());
             }
             res.map_err(|e| format!("ZPAQ 解压失败：{e}"))?;
         }
         ("zpaq5", Some((key, nonce))) => {
+            static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
             let dr = DecryptReader::new(
                 BufReader::new(file.take(header.payload_size)),
                 key,
@@ -2023,7 +2259,8 @@ fn decompress_payload(
                 header.payload_size,
             );
             let reader = BufReader::new(dr);
-            let res = zpaq_rs::decompress_stream(reader, &mut cw);
+            let cancel = ctx.cancel_ref().unwrap_or(&NEVER_CANCEL);
+            let res = zpaq_rs::decompress_stream_with_cancel(reader, &mut cw, cancel);
             if ctx.is_cancelled() {
                 return Err(CANCEL_MSG.to_string());
             }

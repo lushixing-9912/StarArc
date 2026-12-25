@@ -858,6 +858,10 @@ extern const char* opcodelist[272];  // list of ZPAQL instructions
 // Callback for error handling
 extern void error(const char* msg);
 
+// Optional per-thread cancellation callback used by long compress/decompress loops.
+typedef int (*zpaq_cancel_callback)(void* ctx);
+void set_cancel_callback(zpaq_cancel_callback cb, void* ctx);
+
 // Virtual base classes for input and output
 // get() and put() must be overridden to read or write 1 byte.
 // read() and write() may be overridden to read or write n bytes more
