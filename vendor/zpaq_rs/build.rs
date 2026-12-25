@@ -100,12 +100,15 @@ fn main() {
         .flag_if_supported("-Wno-unused-const-variable")
         .define("NDEBUG", None);
 
-    // Only define unix on UNIX systems (not on Windows)
-    #[cfg(unix)]
-    build.define("unix", None);
-
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    // Only define unix when compiling for a unix-like target. Using the
+    // build-script host cfg here would wrongly define unix when cross-compiling
+    // from Linux to Windows.
+    if target_os != "windows" {
+        build.define("unix", None);
+    }
 
     // libzpaq JIT is x86_64-specific. Force NOJIT on non-x86_64 targets,
     // while still allowing explicit `--features nojit` on x86_64.
@@ -135,13 +138,13 @@ fn main() {
     // Notes:
     // - On Windows with clang++ + MSVC linker, -flto produces LLVM IR
     //   which lib.exe can't handle, so we skip LTO on Windows.
-    // - On NetBSD, archive/link toolchains commonly miss the LTO plugin for
-    //   C++ objects, which can drop symbols from libzpaq_rs_ffi.a. Disable
-    //   C++-side LTO there to preserve reliable linking.
+    // - On Linux, the GNU ld LTO plugin is unavailable in the minimal cloud
+    //   toolchain, which drops symbols from libzpaq_rs_ffi.a. Disable there too.
     let profile = env::var("PROFILE").unwrap_or_default();
     if (profile == "release" || profile == "bench")
         && target_os != "windows"
         && target_os != "netbsd"
+        && target_os != "linux"
     {
         build.flag_if_supported("-flto");
     }
@@ -150,8 +153,8 @@ fn main() {
 
     // On Windows, zpaq needs advapi32 for CryptoAPI (CryptAcquireContext, etc.)
     // and shell32 for CommandLineToArgvW used by zpaq.cpp's MinGW main().
-    #[cfg(windows)]
-    {
+    // Check the target OS so Linux -> Windows cross builds link them as well.
+    if target_os == "windows" {
         println!("cargo:rustc-link-lib=advapi32");
         println!("cargo:rustc-link-lib=shell32");
     }

@@ -608,6 +608,37 @@ pub fn repair_archive(
     }
 }
 
+/// 归档校验结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub files: usize,
+    pub dirs: usize,
+    pub bytes: u64,
+}
+
+/// 校验归档完整性：把全部条目解出到临时目录（校验 CRC / 解压数据 / 密码），
+/// 完成后自动清理临时目录，不改动原归档与用户目录。
+pub fn verify_archive(
+    path: &Path,
+    password: Option<&str>,
+    ctx: &ProgressCtx,
+) -> Result<VerifyReport, String> {
+    ctx.report(0.0, "准备校验");
+    let work_root = temp_path_in(&std::env::temp_dir(), "stararc-verify");
+    fs::create_dir_all(&work_root).map_err(|e| format!("创建校验临时目录失败：{e}"))?;
+    let dest = work_root.join("out");
+    let result = (|| -> Result<VerifyReport, String> {
+        let summary = formats::extract_any_with_password(path, &dest, password, ctx)?;
+        Ok(VerifyReport {
+            files: summary.files,
+            dirs: summary.dirs,
+            bytes: summary.bytes,
+        })
+    })();
+    let _ = fs::remove_dir_all(&work_root);
+    result
+}
+
 /// 合并分卷归档：`input` 可以是 `.part001` 或原始归档名。
 pub fn merge_archive(input: &Path, output: &Path) -> Result<u64, String> {
     let _ = extension_lower(input);

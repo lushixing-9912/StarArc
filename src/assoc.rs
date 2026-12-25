@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 /// `.star` 关联使用的 ProgID，写入当前用户注册表（HKCU），无需管理员权限。
 pub const PROG_ID: &str = "JianYa.StarArchive";
 
+#[allow(dead_code)]
 const EXTRACT_EXTS: [&str; 13] = [
     ".star", ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz",
     ".zst", ".tzst",

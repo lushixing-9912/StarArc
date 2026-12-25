@@ -1,6 +1,6 @@
 [package]
 name = "stararc"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 description = "StarArc 简洁压缩归档工具（LZMA2/BCJ + ZPAQ 双引擎，兼容 RAR/RAR5/ZIP/7Z 等解压）"

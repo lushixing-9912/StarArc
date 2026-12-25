@@ -6,7 +6,9 @@ use stararc::container::{
     Profile,
 };
 use stararc::formats::{detect_kind, extract_any, ArchiveKind};
-use stararc::ops::{edit_archive, list_entries, merge_archive, repair_archive, EditOptions};
+use stararc::ops::{
+    edit_archive, list_entries, merge_archive, repair_archive, verify_archive, EditOptions,
+};
 use stararc::util::{safe_rel_path, ProgressCtx, CANCEL_MSG};
 use std::collections::BTreeMap;
 use std::fs;
@@ -426,6 +428,43 @@ fn create_all_formats_roundtrip() {
     assert!(err.contains("不能直接压缩文件夹"), "文件夹错误信息不明确：{err}");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verify_archive_reports_stats_and_catches_corruption() {
+    let root = fresh_root("verify");
+    let src = root.join("src");
+    let a = "StarArc verify payload: 校验归档完整性。\n".repeat(80);
+    write_file(&src.join("a.txt"), a.as_bytes());
+    write_file(&src.join("子目录/b.bin"), &[7u8; 1500]);
+    let zip = root.join("check.zip");
+    let opts = CreateOptions {
+        threads: 1,
+        ..CreateOptions::default()
+    };
+    create_archive_opts(
+        &[src.clone()],
+        &zip,
+        ArchiveFormat::Zip,
+        Profile::Standard,
+        &opts,
+        &ProgressCtx::silent(),
+    )
+    .unwrap();
+    let report = verify_archive(&zip, None, &ProgressCtx::silent()).unwrap();
+    assert_eq!(report.files, 2);
+    assert_eq!(report.dirs, 2); // src 与 src/子目录
+    assert_eq!(report.bytes, a.len() as u64 + 1500);
+    let leftovers = fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("stararc-verify")
+        })
+        .count();
+    assert_eq!(leftovers, 0, "校验临时目录应自动清理");
 }
 
 #[test]

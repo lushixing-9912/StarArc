@@ -3,7 +3,10 @@ use crate::formats::{
     describe_archive, extract_any_with_password, inspect_archive_with_password, is_archive_path,
     ArchiveInfo,
 };
-use crate::ops::{edit_archive, list_entries, merge_archive, repair_archive, EditOptions, EntryInfo};
+use crate::ops::{
+    edit_archive, list_entries, merge_archive, repair_archive, verify_archive, EditOptions,
+    EntryInfo,
+};
 use crate::theme::{
     self, ACCENT, ACCENT_BORDER, ACCENT_HOVER, ACCENT_SOFT, BG, DANGER, DANGER_SOFT, LINE,
     LINE_STRONG, MIN_ACCENT, MIN_ACCENT_HOVER, MIN_BG, MIN_FAINT, MIN_LINE, MIN_LINE_SOFT,
@@ -12,8 +15,9 @@ use crate::theme::{
 };
 use crate::util::{
     archive_stem, default_extract_dir, format_bytes, parent_dir, sanitize_file_stem,
-    split_part_base_name, unique_path, ProgressCtx, CANCEL_MSG,
+    split_part_base_name, unique_path, unix_now, ProgressCtx, CANCEL_MSG,
 };
+use serde::{Deserialize, Serialize};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Label, Layout, Margin, Response, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -22,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiStyle {
@@ -30,12 +34,153 @@ pub enum UiStyle {
     Detailed,
 }
 
-fn ui_style_path() -> PathBuf {
+struct SizeAnim {
+    from: Vec2,
+    to: Vec2,
+    start: f64,
+}
+
+impl SizeAnim {
+    const DURATION: f32 = 0.24;
+
+    fn sample(&self, now: f64) -> (Vec2, f32) {
+        let t = (((now - self.start) as f32) / Self::DURATION).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        (self.from + (self.to - self.from) * eased, t)
+    }
+}
+
+const MIN_MINIMAL_W: f32 = 520.0;
+const MIN_MINIMAL_H: f32 = 240.0;
+const MAX_MINIMAL_H: f32 = 720.0;
+const MIN_MARGIN_Y: f32 = 8.0;
+
+fn app_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("JianYa")
-        .join("ui_style.txt")
+}
+
+fn ui_style_path() -> PathBuf {
+    app_data_dir().join("ui_style.txt")
+}
+
+fn settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+fn history_path() -> PathBuf {
+    app_data_dir().join("history.json")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedSettings {
+    format: String,
+    profile: String,
+    repair_data: bool,
+}
+
+impl Default for SavedSettings {
+    fn default() -> Self {
+        Self {
+            format: ArchiveFormat::Star.cli_key().into(),
+            profile: Profile::Standard.cli_key().into(),
+            repair_data: true,
+        }
+    }
+}
+
+fn parse_format_key(key: &str) -> Option<ArchiveFormat> {
+    ArchiveFormat::ALL
+        .iter()
+        .copied()
+        .find(|f| f.cli_key().eq_ignore_ascii_case(key.trim()))
+}
+
+fn load_settings() -> Result<SavedSettings, String> {
+    let raw = std::fs::read_to_string(settings_path())
+        .map_err(|e| format!("读取 settings.json 失败：{e}"))?;
+    let parsed: SavedSettings =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 settings.json 失败：{e}"))?;
+    Ok(parsed)
+}
+
+fn save_settings(format: ArchiveFormat, profile: Profile, repair_data: bool) {
+    let saved = SavedSettings {
+        format: format.cli_key().to_string(),
+        profile: profile.cli_key().to_string(),
+        repair_data,
+    };
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&saved) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct HistoryEntry {
+    kind: String,
+    message: String,
+    output: String,
+    unix_time: u64,
+}
+
+fn load_history() -> Vec<HistoryEntry> {
+    let Ok(raw) = std::fs::read_to_string(history_path()) else {
+        return Vec::new();
+    };
+    let mut list: Vec<HistoryEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    if list.len() > 8 {
+        list.truncate(8);
+    }
+    list
+}
+
+fn save_history(list: &[HistoryEntry]) {
+    let path = history_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// 新任务置顶；同一输出路径只保留最新一条，最多 8 条。
+fn push_history(list: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
+    list.retain(|e| e.output != entry.output);
+    list.insert(0, entry);
+    if list.len() > 8 {
+        list.truncate(8);
+    }
+}
+
+fn format_history_time(unix_time: u64) -> String {
+    let secs = unix_time + 8 * 3600;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60
+    )
 }
 
 pub fn load_ui_style() -> UiStyle {
@@ -70,12 +215,14 @@ enum JobKind {
     BatchExtract,
     Repair,
     Merge,
+    Verify,
 }
 
 struct RunningJob {
     rx: Receiver<WorkerMsg>,
     cancel: Arc<AtomicBool>,
     kind: JobKind,
+    started: Instant,
 }
 
 enum WorkerMsg {
@@ -118,9 +265,11 @@ pub struct StarArcApp {
     last_output: Option<PathBuf>,
     screenshot_path: Option<PathBuf>,
     screenshot_frames: u32,
+    screenshot_settle: u32,
     screenshot_requested: bool,
     test_switch: Option<UiStyle>,
     test_switch_done: bool,
+    test_switch_at: Option<f64>,
     compress_password: String,
     extract_password: String,
     split_text: String,
@@ -132,7 +281,21 @@ pub struct StarArcApp {
     edit_entries: Vec<EntryInfo>,
     edit_selected: Option<String>,
     edit_new_name: String,
+    edit_filter: String,
     edit_message: Option<String>,
+    size_anim: Option<SizeAnim>,
+    minimal_fit_target: Option<f32>,
+    confirm_close: bool,
+    exit_after_job: bool,
+    confirm_overwrite: Option<PathBuf>,
+    help_open: bool,
+    history: Vec<HistoryEntry>,
+    history_open: bool,
+    preview_open: bool,
+    preview_entries: Vec<EntryInfo>,
+    preview_filter: String,
+    preview_sort_size: bool,
+    preview_message: Option<String>,
 }
 
 fn is_archive_candidate(path: &Path) -> bool {
@@ -184,14 +347,18 @@ fn parse_size_text(text: &str) -> Result<Option<u64>, String> {
 impl StarArcApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
+        let saved_settings = load_settings().unwrap_or_default();
+        let saved_format = parse_format_key(&saved_settings.format).unwrap_or(ArchiveFormat::Star);
+        let saved_profile =
+            Profile::from_cli(&saved_settings.profile).unwrap_or(Profile::Standard);
         let mut app = Self {
             tab: Tab::Compress,
             ui_style: load_ui_style(),
             inputs: Vec::new(),
             output: None,
             output_custom: false,
-            format: ArchiveFormat::Star,
-            profile: Profile::Standard,
+            format: saved_format,
+            profile: saved_profile,
             archive: None,
             archive_info: None,
             extract_dest: None,
@@ -203,6 +370,7 @@ impl StarArcApp {
             last_output: None,
             screenshot_path: std::env::var_os("STARARC_SHOT").map(PathBuf::from),
             screenshot_frames: 0,
+            screenshot_settle: 0,
             screenshot_requested: false,
             test_switch: std::env::var("STARARC_TEST_SWITCH").ok().and_then(|v| {
                 if v.eq_ignore_ascii_case("detailed") {
@@ -214,19 +382,40 @@ impl StarArcApp {
                 }
             }),
             test_switch_done: false,
+            test_switch_at: None,
             compress_password: String::new(),
             extract_password: String::new(),
             split_text: String::new(),
             threads_text: String::new(),
             memory_text: String::new(),
-            repair_data: true,
+            repair_data: saved_settings.repair_data,
             show_advanced: std::env::var("STARARC_TEST_ADV").is_ok(),
             edit_open: false,
             edit_entries: Vec::new(),
             edit_selected: None,
             edit_new_name: String::new(),
+            edit_filter: String::new(),
             edit_message: None,
+            size_anim: None,
+            minimal_fit_target: None,
+            confirm_close: false,
+            exit_after_job: false,
+            confirm_overwrite: None,
+            help_open: std::env::var_os("STARARC_TEST_HELP").is_some(),
+            history: load_history(),
+            history_open: std::env::var_os("STARARC_TEST_HISTORY").is_some(),
+            preview_open: false,
+            preview_entries: Vec::new(),
+            preview_filter: String::new(),
+            preview_sort_size: false,
+            preview_message: None,
         };
+        if let Some(out) = std::env::var_os("STARARC_TEST_OUTPUT") {
+            if !out.is_empty() {
+                app.output = Some(PathBuf::from(out));
+                app.output_custom = true;
+            }
+        }
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
         let mut mode_extract = false;
         let mut mode_compress = false;
@@ -258,14 +447,26 @@ impl StarArcApp {
         }
         if std::env::var("STARARC_TEST_EDIT").is_ok() && app.archive.is_some() {
             app.open_edit_window();
+            if let Ok(q) = std::env::var("STARARC_TEST_EDIT_FILTER") {
+                app.edit_filter = q;
+            }
+        }
+        if std::env::var("STARARC_TEST_PREVIEW").is_ok() && app.archive.is_some() {
+            app.open_preview_window();
+            if let Ok(q) = std::env::var("STARARC_TEST_PREVIEW_FILTER") {
+                app.preview_filter = q;
+            }
         }
         if app.show_advanced {
             let size = match app.ui_style {
                 UiStyle::Minimal => egui::vec2(520.0, 480.0),
-                UiStyle::Detailed => egui::vec2(780.0, 720.0),
+                UiStyle::Detailed => egui::vec2(780.0, 640.0),
             };
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        if std::env::var("STARARC_TEST_VERIFY").is_ok() && app.archive.is_some() {
+            app.start_verify(&cc.egui_ctx);
         }
         app
     }
@@ -332,19 +533,109 @@ impl StarArcApp {
         self.inputs.len() == 1 && self.inputs[0].is_file()
     }
 
+    fn target_size(&self, style: UiStyle, advanced: bool) -> Vec2 {
+        match style {
+            UiStyle::Minimal => egui::vec2(
+                MIN_MINIMAL_W,
+                self.minimal_fit_target
+                    .unwrap_or(if advanced { 394.0 } else { 263.0 }),
+            ),
+            UiStyle::Detailed => egui::vec2(780.0, 640.0),
+        }
+    }
+
+    fn animate_window_size(&mut self, to: Vec2, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let current = if let Some(anim) = &self.size_anim {
+            anim.sample(now).0
+        } else {
+            let rect = ctx.content_rect();
+            if rect.width() > 1.0 && rect.height() > 1.0 {
+                rect.size()
+            } else {
+                to
+            }
+        };
+        if (current - to).length() < 0.75 {
+            self.size_anim = None;
+            return;
+        }
+        self.size_anim = Some(SizeAnim {
+            from: current,
+            to,
+            start: now,
+        });
+        ctx.request_repaint();
+    }
+
+    fn tick_window_animation(&mut self, ctx: &egui::Context) {
+        let Some(anim) = &self.size_anim else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        let (size, t) = anim.sample(now);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        if t < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            self.size_anim = None;
+            ctx.request_repaint();
+        }
+    }
+
+    fn modal_min_height(&self) -> Option<f32> {
+        if self.edit_open {
+            Some(410.0)
+        } else if self.preview_open {
+            Some(480.0)
+        } else if self.help_open || self.history_open {
+            Some(440.0)
+        } else if self.confirm_overwrite.is_some() || self.confirm_close {
+            Some(310.0)
+        } else {
+            None
+        }
+    }
+
+    fn fit_minimal_window(&mut self, ctx: &egui::Context, content_height: f32) {
+        if self.ui_style != UiStyle::Minimal {
+            return;
+        }
+        if self.modal_min_height().is_some() {
+            self.minimal_fit_target = None;
+            return;
+        }
+        let target_h = (content_height + MIN_MARGIN_Y * 2.0 + 1.0)
+            .round()
+            .clamp(MIN_MINIMAL_H, MAX_MINIMAL_H);
+        if let Some(last) = self.minimal_fit_target {
+            if (last - target_h).abs() <= 1.0 {
+                return;
+            }
+        }
+        self.minimal_fit_target = Some(target_h);
+        let target = egui::vec2(MIN_MINIMAL_W, target_h);
+        if let Some(anim) = &mut self.size_anim {
+            anim.to = target;
+            ctx.request_repaint();
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+        }
+    }
+
     fn set_ui_style(&mut self, style: UiStyle, ctx: &egui::Context) {
         if self.ui_style == style {
             return;
         }
         self.ui_style = style;
         save_ui_style(style);
-        let size = match (style, self.show_advanced) {
-            (UiStyle::Minimal, false) => egui::vec2(520.0, 380.0),
-            (UiStyle::Minimal, true) => egui::vec2(520.0, 480.0),
-            (UiStyle::Detailed, false) => egui::vec2(780.0, 640.0),
-            (UiStyle::Detailed, true) => egui::vec2(780.0, 720.0),
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        if style == UiStyle::Minimal {
+            self.minimal_fit_target = None;
+            ctx.request_repaint();
+        } else {
+            let size = self.target_size(style, self.show_advanced);
+            self.animate_window_size(size, ctx);
+        }
     }
 
     fn set_show_advanced(&mut self, value: bool, ctx: &egui::Context) {
@@ -352,13 +643,463 @@ impl StarArcApp {
             return;
         }
         self.show_advanced = value;
-        let size = match (self.ui_style, value) {
-            (UiStyle::Minimal, false) => egui::vec2(520.0, 380.0),
-            (UiStyle::Minimal, true) => egui::vec2(520.0, 480.0),
-            (UiStyle::Detailed, false) => egui::vec2(780.0, 640.0),
-            (UiStyle::Detailed, true) => egui::vec2(780.0, 720.0),
+        if self.ui_style == UiStyle::Minimal {
+            self.minimal_fit_target = None;
+            ctx.request_repaint();
+        } else {
+            let size = self.target_size(self.ui_style, value);
+            self.animate_window_size(size, ctx);
+        }
+    }
+
+    fn pick_input_files(&mut self) {
+        if let Some(files) = rfd::FileDialog::new().pick_files() {
+            self.add_inputs(files);
+            self.status = None;
+        }
+    }
+
+    fn pick_input_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            self.add_inputs(vec![dir]);
+            self.status = None;
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.help_open {
+                self.help_open = false;
+                return;
+            }
+            if self.history_open {
+                self.history_open = false;
+                return;
+            }
+            if self.edit_open {
+                self.edit_open = false;
+                return;
+            }
+            if self.preview_open {
+                self.preview_open = false;
+                return;
+            }
+            if self.confirm_overwrite.is_some() {
+                self.confirm_overwrite = None;
+                return;
+            }
+            if self.confirm_close {
+                self.confirm_close = false;
+                return;
+            }
+            if self.is_busy() {
+                if let Some(job) = &self.job {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+            if !self.edit_open
+                && !self.preview_open
+                && !self.confirm_close
+                && self.confirm_overwrite.is_none()
+            {
+                self.help_open = !self.help_open;
+                return;
+            }
+        }
+        if ctx.egui_wants_keyboard_input()
+            || self.edit_open
+            || self.preview_open
+            || self.confirm_close
+            || self.help_open
+            || self.history_open
+            || self.confirm_overwrite.is_some()
+        {
+            return;
+        }
+        if !self.is_busy()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Tab))
+        {
+            self.tab = match self.tab {
+                Tab::Compress => Tab::Extract,
+                Tab::Extract => Tab::Compress,
+            };
+        }
+        if !self.is_busy()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::M))
+        {
+            let target = match self.ui_style {
+                UiStyle::Minimal => UiStyle::Detailed,
+                UiStyle::Detailed => UiStyle::Minimal,
+            };
+            self.set_ui_style(target, ctx);
+        }
+        if !self.is_busy()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O))
+        {
+            match self.tab {
+                Tab::Compress => self.pick_input_files(),
+                Tab::Extract => self.pick_archive_dialog(),
+            }
+        }
+        if !self.is_busy()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+        {
+            match self.tab {
+                Tab::Compress => self.start_compress(ctx),
+                Tab::Extract => self.start_extract(ctx),
+            }
+        }
+    }
+
+    fn help_window(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
+        }
+        let compact = self.ui_style == UiStyle::Minimal;
+        let (main, muted) = if compact {
+            (MIN_TEXT, MIN_MUTED)
+        } else {
+            (TEXT, TEXT_MUTED)
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        let mut open = self.help_open;
+        let mut close = false;
+        egui::Window::new("快捷键与关于")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.set_min_width(330.0);
+                ui.label(
+                    RichText::new(format!("简压（StarArc）v{}", env!("CARGO_PKG_VERSION")))
+                        .font(theme::font(15.0, true))
+                        .color(main),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("简洁、可靠的本地压缩工具。所有压缩与解压都在本机完成，不联网。")
+                        .font(theme::font(12.0, false))
+                        .color(muted),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("快捷键")
+                        .font(theme::font(12.5, true))
+                        .color(main),
+                );
+                ui.add_space(2.0);
+                egui::Grid::new("stararc_help_shortcuts")
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        for (key, desc) in [
+                            ("Ctrl+Enter", "开始压缩 / 解压"),
+                            ("Ctrl+Tab", "切换压缩 / 解压页"),
+                            ("Ctrl+O", "添加文件 / 选择压缩包"),
+                            ("Ctrl+M", "切换极简 / 详细界面"),
+                            ("Esc", "取消任务 / 关闭弹窗"),
+                            ("F1", "打开或关闭本窗口"),
+                            ("拖放文件", "拖到窗口任意位置即可添加"),
+                        ] {
+                            ui.label(
+                                RichText::new(key)
+                                    .font(theme::font(12.0, true))
+                                    .color(main),
+                            );
+                            ui.label(
+                                RichText::new(desc)
+                                    .font(theme::font(12.0, false))
+                                    .color(muted),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(10.0);
+                if soft_button(ui, "知道了", false).clicked() {
+                    close = true;
+                }
+            });
+        self.help_open = open && !close;
+    }
+
+    fn history_window(&mut self, ctx: &egui::Context) {
+        if !self.history_open {
+            return;
+        }
+        let compact = self.ui_style == UiStyle::Minimal;
+        if compact {
+            ctx.all_styles_mut(apply_minimal_style_to);
+        }
+        let (main, muted, faint, surface, line) = if compact {
+            (MIN_TEXT, MIN_MUTED, MIN_FAINT, MIN_SOFT, MIN_LINE)
+        } else {
+            (TEXT, TEXT_MUTED, TEXT_FAINT, SURFACE_SOFT, LINE)
+        };
+        let mut open = self.history_open;
+        let mut close = false;
+        let mut clear = false;
+        let items = self.history.clone();
+        egui::Window::new("最近任务")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(if compact { 430.0 } else { 470.0 })
+            .show(ctx, |ui| {
+                ui.set_min_width(if compact { 390.0 } else { 430.0 });
+                if items.is_empty() {
+                    ui.label(
+                        RichText::new("还没有完成的任务记录。")
+                            .font(theme::font(13.0, true))
+                            .color(main),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("成功压缩、解压、修复或合并后，会自动记在这里，最多保留 8 条。")
+                            .font(theme::font(12.0, false))
+                            .color(muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "最近完成的 {} 项任务 · 自动保存在本机",
+                            items.len()
+                        ))
+                        .font(theme::font(11.0, false))
+                        .color(faint),
+                    );
+                    ui.add_space(4.0);
+                    ScrollArea::vertical()
+                        .id_salt("stararc_history_scroll")
+                        .max_height(190.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for item in &items {
+                                Frame::new()
+                                    .fill(surface)
+                                    .stroke(Stroke::new(1.0, line))
+                                    .corner_radius(CornerRadius::same(R_SMALL))
+                                    .inner_margin(Margin::symmetric(9, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&item.kind)
+                                                    .font(theme::font(11.5, true))
+                                                    .color(if compact { MIN_ACCENT } else { ACCENT }),
+                                            );
+                                            ui.label(
+                                                RichText::new(format_history_time(item.unix_time))
+                                                    .font(theme::font(11.0, false))
+                                                    .color(faint),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let exists = Path::new(&item.output).exists();
+                                                    if soft_button_styled(
+                                                        ui,
+                                                        "打开位置",
+                                                        false,
+                                                        !exists,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        open_in_explorer(Path::new(&item.output));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&item.message)
+                                                    .font(theme::font(12.0, false))
+                                                    .color(main),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&item.output)
+                                                    .font(theme::font(10.8, false))
+                                                    .color(muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&item.output);
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if !items.is_empty() && soft_button(ui, "清空记录", false).clicked() {
+                        clear = true;
+                    }
+                    if soft_button(ui, "关闭", false).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if clear {
+            self.history.clear();
+            save_history(&[]);
+        }
+        self.history_open = open && !close;
+    }
+
+    fn overwrite_modal(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.confirm_overwrite.clone() else {
+            return;
+        };
+        let compact = self.ui_style == UiStyle::Minimal;
+        let (main, muted) = if compact {
+            (MIN_TEXT, MIN_MUTED)
+        } else {
+            (TEXT, TEXT_MUTED)
+        };
+        let mut cancel = false;
+        let mut confirm = false;
+        egui::Window::new("确认覆盖")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(318.0);
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("目标文件已存在")
+                        .font(theme::font(14.0, true))
+                        .color(main),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("目标文件"),
+                    )
+                    .font(theme::font(12.5, true))
+                    .color(main),
+                );
+                ui.add(
+                    Label::new(
+                        RichText::new(path.display().to_string())
+                            .font(theme::font(11.0, false))
+                            .color(muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("继续会替换原文件内容，且无法撤销。")
+                        .font(theme::font(12.0, false))
+                        .color(muted),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("取消")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                    if ui
+                        .button(RichText::new("覆盖并压缩").color(DANGER))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                });
+            });
+        if cancel {
+            self.confirm_overwrite = None;
+        }
+        if confirm {
+            self.confirm_overwrite = None;
+            self.start_compress_inner(ctx, true);
+        }
+    }
+
+    fn close_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.confirm_close {
+            return;
+        }
+        let job_name = match self.job.as_ref().map(|j| j.kind) {
+            Some(JobKind::Compress) => "压缩",
+            Some(JobKind::Extract) => "解压",
+            Some(JobKind::BatchExtract) => "批量解压",
+            Some(JobKind::Repair) => "修复",
+            Some(JobKind::Merge) => "合并分卷",
+            Some(JobKind::Verify) => "校验",
+            None => "后台",
+        };
+        let mut keep_running = false;
+        let mut confirm_exit = false;
+        egui::Window::new("确认退出")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(306.0);
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("{job_name}任务仍在进行"))
+                        .font(theme::font(14.0, true))
+                        .color(if self.ui_style == UiStyle::Minimal {
+                            MIN_TEXT
+                        } else {
+                            TEXT
+                        }),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("直接退出会中断任务。可以继续等待，或取消任务并在安全清理后退出。")
+                            .font(theme::font(12.0, false))
+                            .color(if self.ui_style == UiStyle::Minimal {
+                                MIN_MUTED
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("继续任务")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        keep_running = true;
+                    }
+                    if ui
+                        .button(RichText::new("取消任务并退出").color(DANGER))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        confirm_exit = true;
+                    }
+                });
+            });
+        if keep_running {
+            self.confirm_close = false;
+        }
+        if confirm_exit {
+            self.confirm_close = false;
+            self.exit_after_job = true;
+            if let Some(job) = &self.job {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     fn pick_output_path(&mut self) {
@@ -440,6 +1181,10 @@ impl StarArcApp {
     }
 
     fn start_compress(&mut self, ctx: &egui::Context) {
+        self.start_compress_inner(ctx, false);
+    }
+
+    fn start_compress_inner(&mut self, ctx: &egui::Context, overwrite_ok: bool) {
         if self.is_busy() {
             return;
         }
@@ -514,6 +1259,10 @@ impl StarArcApp {
             }
         }
         opts.repair_data = self.repair_data && format == ArchiveFormat::Star;
+        if !overwrite_ok && output.exists() {
+            self.confirm_overwrite = Some(output);
+            return;
+        }
         let inputs = self.inputs.clone();
         let profile = self.profile;
         let (tx, rx) = mpsc::channel();
@@ -557,6 +1306,7 @@ impl StarArcApp {
                     rx,
                     cancel,
                     kind: JobKind::Compress,
+                    started: Instant::now(),
                 });
                 self.progress = 0.0;
                 self.stage = "准备压缩".into();
@@ -638,6 +1388,7 @@ impl StarArcApp {
                     rx,
                     cancel,
                     kind: JobKind::Extract,
+                    started: Instant::now(),
                 });
                 self.progress = 0.0;
                 self.stage = "准备解压".into();
@@ -647,6 +1398,77 @@ impl StarArcApp {
                 self.status = Some(Status {
                     tone: Tone::Error,
                     text: format!("无法启动解压任务：{e}"),
+                });
+            }
+        }
+    }
+
+    fn start_verify(&mut self, ctx: &egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(archive) = self.archive.clone() else {
+            self.status = Some(Status {
+                tone: Tone::Error,
+                text: "请先选择要校验的压缩包".into(),
+            });
+            return;
+        };
+        let password = if self.extract_password.is_empty() {
+            None
+        } else {
+            Some(self.extract_password.clone())
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx2 = ctx.clone();
+        let cancel2 = cancel.clone();
+        let tx2 = tx.clone();
+        let cb: Arc<dyn Fn(f32, String) + Send + Sync> = Arc::new(move |f, s| {
+            let _ = tx2.send(WorkerMsg::Progress(f, format!("校验：{s}")));
+            ctx2.request_repaint();
+        });
+        let ctx3 = ctx.clone();
+        let archive_name = archive
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("当前归档")
+            .to_string();
+        let spawned = std::thread::Builder::new()
+            .name("stararc-verify".into())
+            .spawn(move || {
+                let progress = ProgressCtx::new(Some(cb), Some(cancel2));
+                let res = verify_archive(&archive, password.as_deref(), &progress).map(|r| {
+                    JobDone {
+                        message: format!(
+                            "校验通过：{} 个文件，{} 个目录，原始共 {}（{}）",
+                            r.files,
+                            r.dirs,
+                            format_bytes(r.bytes),
+                            archive_name
+                        ),
+                        output: archive.clone(),
+                    }
+                });
+                let _ = tx.send(WorkerMsg::Done(res));
+                ctx3.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                self.job = Some(RunningJob {
+                    rx,
+                    cancel,
+                    kind: JobKind::Verify,
+                    started: Instant::now(),
+                });
+                self.progress = 0.0;
+                self.stage = "准备校验".into();
+                self.status = None;
+            }
+            Err(e) => {
+                self.status = Some(Status {
+                    tone: Tone::Error,
+                    text: format!("无法启动校验任务：{e}"),
                 });
             }
         }
@@ -736,6 +1558,7 @@ impl StarArcApp {
                     rx,
                     cancel,
                     kind: JobKind::BatchExtract,
+                    started: Instant::now(),
                 });
                 self.progress = 0.0;
                 self.stage = "准备批量解压".into();
@@ -784,6 +1607,7 @@ impl StarArcApp {
                     rx,
                     cancel,
                     kind: JobKind::Repair,
+                    started: Instant::now(),
                 });
                 self.progress = 0.0;
                 self.stage = "准备修复".into();
@@ -825,6 +1649,7 @@ impl StarArcApp {
                     rx,
                     cancel,
                     kind: JobKind::Merge,
+                    started: Instant::now(),
                 });
                 self.progress = 0.0;
                 self.stage = "合并分卷".into();
@@ -872,6 +1697,7 @@ impl StarArcApp {
         self.edit_message = None;
         self.edit_selected = None;
         self.edit_new_name.clear();
+        self.edit_filter.clear();
         self.reload_edit_entries();
         self.edit_open = true;
     }
@@ -890,7 +1716,12 @@ impl StarArcApp {
                     "已保存：新增/更新 {}，删除 {}，重命名 {}",
                     sum.added, sum.deleted, sum.renamed
                 ));
-                self.archive_info = inspect_archive_with_password(&archive, None).ok();
+                let pw = if self.extract_password.is_empty() {
+                    None
+                } else {
+                    Some(self.extract_password.as_str())
+                };
+                self.archive_info = inspect_archive_with_password(&archive, pw).ok();
                 self.reload_edit_entries();
             }
             Err(e) => {
@@ -918,6 +1749,10 @@ impl StarArcApp {
         let mut pending: Option<EditOptions> = None;
         let mut refresh = false;
         let entries = self.edit_entries.clone();
+        let filtered: Vec<&EntryInfo> = entries
+            .iter()
+            .filter(|e| entry_matches_filter(&e.name, &self.edit_filter))
+            .collect();
         let compact = self.ui_style == UiStyle::Minimal;
         egui::Window::new("编辑归档")
             .open(&mut open)
@@ -927,7 +1762,10 @@ impl StarArcApp {
             .show(ctx, |ui| {
                 ui.set_min_width(if compact { 380.0 } else { 440.0 });
                 if let Some(msg) = &self.edit_message {
-                    let color = if msg.starts_with("编辑失败") || msg.starts_with("读取条目失败") || msg.starts_with("请选择") {
+                    let color = if msg.starts_with("编辑失败")
+                        || msg.starts_with("读取条目失败")
+                        || msg.starts_with("请选择")
+                    {
                         DANGER
                     } else {
                         ACCENT
@@ -938,25 +1776,68 @@ impl StarArcApp {
                             .color(color),
                     );
                 }
+                if !entries.is_empty() {
+                    ui.horizontal(|ui| {
+                        let clear_w = if self.edit_filter.is_empty() {
+                            0.0
+                        } else {
+                            52.0
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_filter)
+                                .hint_text("筛选条目名称…")
+                                .desired_width((ui.available_width() - clear_w).max(160.0)),
+                        );
+                        if !self.edit_filter.is_empty()
+                            && soft_button(ui, "清除", false).clicked()
+                        {
+                            self.edit_filter.clear();
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
                 if entries.is_empty() {
                     ui.label(
                         RichText::new("没有条目（加密归档请先在解压页填写密码）")
                             .font(theme::font(12.0, false))
                             .color(TEXT_MUTED),
                     );
+                } else if filtered.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "没有匹配“{}”的条目",
+                            self.edit_filter.trim()
+                        ))
+                        .font(theme::font(12.0, false))
+                        .color(TEXT_MUTED),
+                    );
                 } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "显示 {} / {} 个条目",
+                            filtered.len(),
+                            entries.len()
+                        ))
+                        .font(theme::font(11.0, false))
+                        .color(TEXT_FAINT),
+                    );
                     ScrollArea::vertical()
+                        .id_salt("edit_entries_scroll")
                         .max_height(160.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            for e in &entries {
+                            for e in &filtered {
                                 let selected = self.edit_selected.as_deref() == Some(e.name.as_str());
                                 let mark = if e.is_dir {
                                     format!("{}/", e.name)
                                 } else {
                                     format!("{}  ({})", e.name, format_bytes(e.size))
                                 };
-                                if ui.selectable_label(selected, mark).clicked() {
+                                if ui
+                                    .selectable_label(selected, mark)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
                                     self.edit_selected = Some(e.name.clone());
                                     self.edit_new_name = e.name.clone();
                                 }
@@ -1042,6 +1923,293 @@ impl StarArcApp {
         }
     }
 
+    fn reload_preview_entries(&mut self) {
+        let Some(archive) = self.archive.clone() else {
+            return;
+        };
+        let password = if self.extract_password.is_empty() {
+            None
+        } else {
+            Some(self.extract_password.as_str())
+        };
+        match list_entries(&archive, password, &ProgressCtx::silent()) {
+            Ok((_, entries)) => {
+                self.preview_entries = entries;
+                self.preview_message = None;
+            }
+            Err(e) => {
+                self.preview_entries.clear();
+                self.preview_message = Some(format!("读取内容失败：{e}"));
+            }
+        }
+    }
+
+    fn open_preview_window(&mut self) {
+        if self.archive.is_none() {
+            return;
+        }
+        self.preview_filter.clear();
+        self.preview_sort_size = false;
+        self.preview_message = None;
+        self.reload_preview_entries();
+        self.preview_open = true;
+    }
+
+    fn preview_window(&mut self, ctx: &egui::Context) {
+        if !self.preview_open {
+            return;
+        }
+        let compact = self.ui_style == UiStyle::Minimal;
+        if compact {
+            ctx.all_styles_mut(apply_minimal_style_to);
+        } else {
+            ctx.all_styles_mut(|style| {
+                style.text_styles.insert(
+                    egui::TextStyle::Heading,
+                    egui::FontId::new(16.0, egui::FontFamily::Proportional),
+                );
+            });
+        }
+        let (main, muted, faint, surface, accent) = if compact {
+            (MIN_TEXT, MIN_MUTED, MIN_FAINT, MIN_SOFT, MIN_ACCENT)
+        } else {
+            (TEXT, TEXT_MUTED, TEXT_FAINT, SURFACE_SOFT, ACCENT)
+        };
+        let entries = self.preview_entries.clone();
+        let (files, dirs, total_size, encrypted) = preview_stats(&entries);
+        let mut filtered: Vec<&EntryInfo> = entries
+            .iter()
+            .filter(|e| entry_matches_filter(&e.name, &self.preview_filter))
+            .collect();
+        if self.preview_sort_size {
+            filtered.sort_by(|a, b| {
+                b.size
+                    .cmp(&a.size)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        } else {
+            filtered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        }
+        let busy = self.is_busy();
+        let can_start = self.archive.is_some() && self.extract_dest.is_some() && !busy;
+        let mut open = self.preview_open;
+        let mut close = false;
+        let mut start = false;
+        let archive_name = self
+            .archive
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("当前归档")
+            .to_string();
+        egui::Window::new("内容预览")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(if compact { 430.0 } else { 500.0 })
+            .show(ctx, |ui| {
+                ui.set_width(if compact { 398.0 } else { 468.0 });
+                ui.add(
+                    Label::new(
+                        RichText::new(&archive_name)
+                            .font(theme::font(13.0, true))
+                            .color(main),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&archive_name);
+                if let Some(msg) = &self.preview_message {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .font(theme::font(12.0, false))
+                            .color(DANGER),
+                    );
+                }
+                if entries.is_empty() && self.preview_message.is_none() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("归档里没有条目。")
+                            .font(theme::font(12.5, false))
+                            .color(muted),
+                    );
+                } else if !entries.is_empty() {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} 个文件 · {} 个文件夹 · 原始共 {}",
+                                files,
+                                dirs,
+                                format_bytes(total_size)
+                            ))
+                            .font(theme::font(11.0, false))
+                            .color(muted),
+                        );
+                        if encrypted > 0 {
+                            ui.label(
+                                RichText::new(format!("· {encrypted} 项加密"))
+                                    .font(theme::font(11.0, true))
+                                    .color(accent),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let clear_w = if self.preview_filter.is_empty() {
+                            0.0
+                        } else {
+                            48.0
+                        };
+                        let sort_w = 62.0;
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.preview_filter)
+                                .hint_text("筛选文件名…")
+                                .desired_width(
+                                    (ui.available_width() - clear_w - sort_w - 10.0).max(150.0),
+                                ),
+                        );
+                        if !self.preview_filter.is_empty()
+                            && soft_button(ui, "清除", false).clicked()
+                        {
+                            self.preview_filter.clear();
+                        }
+                        let sort_label = if self.preview_sort_size {
+                            "按大小 ↓"
+                        } else {
+                            "按名称 ↓"
+                        };
+                        if soft_button(ui, sort_label, self.preview_sort_size)
+                            .on_hover_text("切换按名称 / 按大小排序")
+                            .clicked()
+                        {
+                            self.preview_sort_size = !self.preview_sort_size;
+                        }
+                    });
+                    ui.add_space(2.0);
+                    if filtered.is_empty() {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 220.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "没有匹配“{}”的条目",
+                                        self.preview_filter.trim()
+                                    ))
+                                    .font(theme::font(12.0, false))
+                                    .color(muted),
+                                );
+                            },
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "显示 {} / {} 个条目",
+                                filtered.len(),
+                                entries.len()
+                            ))
+                            .font(theme::font(10.8, false))
+                            .color(faint),
+                        );
+                        ScrollArea::vertical()
+                            .id_salt("stararc_preview_scroll")
+                            .max_height(220.0)
+                            .min_scrolled_height(220.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for (idx, e) in filtered.iter().enumerate() {
+                                    Frame::new()
+                                        .fill(if idx % 2 == 0 {
+                                            surface
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .corner_radius(CornerRadius::same(3))
+                                        .inner_margin(Margin::symmetric(5, 4))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(if e.is_dir {
+                                                        "文件夹"
+                                                    } else {
+                                                        "文件"
+                                                    })
+                                                    .font(theme::font(10.5, false))
+                                                    .color(faint),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let size_text = if e.is_dir {
+                                                            "—".to_string()
+                                                        } else {
+                                                            format_bytes(e.size)
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(size_text)
+                                                                .font(theme::font(11.0, false))
+                                                                .color(muted),
+                                                        );
+                                                        if e.encrypted {
+                                                            ui.label(
+                                                                RichText::new("加密")
+                                                                    .font(theme::font(10.5, true))
+                                                                    .color(accent),
+                                                            );
+                                                        }
+                                                        ui.with_layout(
+                                                            Layout::left_to_right(Align::Center),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    Label::new(
+                                                                        RichText::new(&e.name)
+                                                                            .font(theme::font(
+                                                                                12.0, false,
+                                                                            ))
+                                                                            .color(main),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(&e.name);
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
+                            });
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if soft_button(ui, "关闭", false).clicked() {
+                        close = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if soft_button_styled(ui, "开始解压", true, !can_start)
+                            .on_hover_text(if busy {
+                                "任务进行中，完成后再试"
+                            } else {
+                                "关闭预览并开始解压"
+                            })
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                    });
+                });
+            });
+        self.preview_open = open && !close && !start;
+        if start && !busy {
+            self.start_extract(ctx);
+        }
+    }
+
     fn poll_job(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.job else {
             return;
@@ -1079,6 +2247,22 @@ impl StarArcApp {
             self.stage.clear();
             match res {
                 Ok(done) => {
+                    let kind_label = match kind {
+                        JobKind::Compress => "压缩",
+                        JobKind::Extract => "解压",
+                        JobKind::BatchExtract => "批量解压",
+                        JobKind::Repair => "修复",
+                        JobKind::Merge => "合并分卷",
+                        JobKind::Verify => "验证",
+                    };
+                    let entry = HistoryEntry {
+                        kind: kind_label.to_string(),
+                        message: done.message.clone(),
+                        output: done.output.to_string_lossy().replace('\\', "/"),
+                        unix_time: unix_now(),
+                    };
+                    push_history(&mut self.history, entry);
+                    save_history(&self.history);
                     self.last_output = Some(done.output.clone());
                     self.status = Some(Status {
                         tone: Tone::Success,
@@ -1098,6 +2282,7 @@ impl StarArcApp {
                             JobKind::BatchExtract => "批量解压失败",
                             JobKind::Repair => "修复失败",
                             JobKind::Merge => "合并失败",
+                            JobKind::Verify => "校验失败",
                         };
                         self.status = Some(Status {
                             tone: Tone::Error,
@@ -1115,6 +2300,7 @@ impl StarArcApp {
     fn compress_advanced_ui(&mut self, ui: &mut Ui, busy: bool, id_salt: &str) {
         let _ = busy;
         let format = self.format;
+        let mut repair_changed = false;
         egui::Grid::new(format!("{id_salt}_adv_grid"))
             .num_columns(2)
             .spacing([8.0, 3.0])
@@ -1168,12 +2354,20 @@ impl StarArcApp {
                 ui.end_row();
 
                 ui.label("修复数据");
-                ui.checkbox(
-                    &mut self.repair_data,
-                    "为 .star 生成修复数据（约 3% 体积，可修复单块损坏）",
-                );
+                if ui
+                    .checkbox(
+                        &mut self.repair_data,
+                        "为 .star 生成修复数据（约 3% 体积，可修复单块损坏）",
+                    )
+                    .changed()
+                {
+                    repair_changed = true;
+                }
                 ui.end_row();
             });
+        if repair_changed {
+            save_settings(self.format, self.profile, self.repair_data);
+        }
     }
 
     fn pick_batch_extract(&mut self, ctx: &egui::Context) {
@@ -1244,6 +2438,8 @@ impl StarArcApp {
 
     fn header(&mut self, ui: &mut Ui) {
         let mut switch_to_minimal = false;
+        let mut open_help = false;
+        let mut open_history = false;
         ui.horizontal(|ui| {
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover());
@@ -1264,13 +2460,31 @@ impl StarArcApp {
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if soft_button(ui, "极简界面", false).clicked() {
+                if mode_switch_button(ui, "to_minimal", "极简模式", false, true).clicked() {
                     switch_to_minimal = true;
+                }
+                if help_button(ui, false)
+                    .on_hover_text("快捷键与关于（F1）")
+                    .clicked()
+                {
+                    open_help = true;
+                }
+                if history_button(ui, false)
+                    .on_hover_text("最近任务")
+                    .clicked()
+                {
+                    open_history = true;
                 }
             });
         });
         if switch_to_minimal {
             self.set_ui_style(UiStyle::Minimal, ui.ctx());
+        }
+        if open_help {
+            self.help_open = true;
+        }
+        if open_history {
+            self.history_open = true;
         }
     }
 
@@ -1451,6 +2665,11 @@ impl StarArcApp {
                                             )
                                             .frame(false),
                                         )
+                                        .on_hover_cursor(if busy {
+                                            egui::CursorIcon::Default
+                                        } else {
+                                            egui::CursorIcon::PointingHand
+                                        })
                                         .clicked()
                                     {
                                         remove_idx = Some(i);
@@ -1503,6 +2722,7 @@ impl StarArcApp {
                     self.output_custom = false;
                     self.refresh_default_output();
                     self.status = None;
+                    save_settings(self.format, self.profile, self.repair_data);
                 }
             });
             ui.add_space(4.0);
@@ -1517,6 +2737,7 @@ impl StarArcApp {
                     if segmented_button(ui, p.label(), self.profile == p, busy).clicked() && !busy {
                         self.profile = p;
                         self.status = None;
+                        save_settings(self.format, self.profile, self.repair_data);
                     }
                 }
             });
@@ -1611,14 +2832,23 @@ impl StarArcApp {
         if busy {
             progress_ui(ui, &self.stage, self.progress, self.job.as_ref());
             if let Some(job) = &self.job {
-                if soft_button(ui, "取消", false).clicked() {
+                let cancelling = job.cancel.load(Ordering::Relaxed);
+                let label = if cancelling { "正在取消…" } else { "取消" };
+                if soft_button_styled(ui, label, false, cancelling)
+                    .on_hover_text("取消任务（Esc）")
+                    .clicked()
+                    && !cancelling
+                {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
             }
         } else {
             let can_start = !self.inputs.is_empty()
                 && (!self.format.is_single_stream() || self.single_stream_ready());
-            if primary_button(ui, "开始压缩", can_start).clicked() {
+            if primary_button(ui, "开始压缩", can_start)
+                .on_hover_text("开始压缩（Ctrl+Enter）")
+                .clicked()
+            {
                 self.start_compress(ui.ctx());
             }
         }
@@ -1646,6 +2876,9 @@ impl StarArcApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if soft_button(ui, "选择压缩包", false).clicked() && !busy {
                             self.pick_archive_dialog();
+                        }
+                        if soft_button_styled(ui, "预览内容", false, busy).clicked() {
+                            self.open_preview_window();
                         }
                     });
                 });
@@ -1784,6 +3017,13 @@ impl StarArcApp {
                 {
                     self.open_edit_window();
                 }
+                if soft_button_styled(ui, "验证归档…", false, busy || self.archive.is_none())
+                    .on_hover_text("解出到临时目录校验完整性，不改动归档")
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.start_verify(&ctx);
+                }
                 if soft_button_styled(ui, "修复归档…", false, busy).clicked() {
                     self.pick_repair_start(ui.ctx());
                 }
@@ -1798,7 +3038,13 @@ impl StarArcApp {
         if busy {
             progress_ui(ui, &self.stage, self.progress, self.job.as_ref());
             if let Some(job) = &self.job {
-                if soft_button(ui, "取消", false).clicked() {
+                let cancelling = job.cancel.load(Ordering::Relaxed);
+                let label = if cancelling { "正在取消…" } else { "取消" };
+                if soft_button_styled(ui, label, false, cancelling)
+                    .on_hover_text("取消任务（Esc）")
+                    .clicked()
+                    && !cancelling
+                {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
             }
@@ -1807,6 +3053,7 @@ impl StarArcApp {
             "开始解压",
             self.archive.is_some() && self.extract_dest.is_some(),
         )
+        .on_hover_text("开始解压（Ctrl+Enter）")
         .clicked()
         {
             self.start_extract(ui.ctx());
@@ -1837,15 +3084,24 @@ impl StarArcApp {
                 self.tab = Tab::Extract;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if minimal_link_button(ui, "详细", !busy)
-                    .on_hover_text("切换到完整界面")
+                if mode_switch_button(ui, "to_detailed", "详细模式", true, !busy).clicked() {
+                    self.set_ui_style(UiStyle::Detailed, &ctx);
+                }
+                if help_button(ui, true)
+                    .on_hover_text("快捷键与关于（F1）")
                     .clicked()
                 {
-                    self.set_ui_style(UiStyle::Detailed, &ctx);
+                    self.help_open = true;
+                }
+                if history_button(ui, true)
+                    .on_hover_text("最近任务")
+                    .clicked()
+                {
+                    self.history_open = true;
                 }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         match self.tab {
             Tab::Compress => self.minimal_compress_ui(ui, busy, drag_hot),
             Tab::Extract => self.minimal_extract_ui(ui, busy, drag_hot),
@@ -1870,7 +3126,7 @@ impl StarArcApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.inputs.is_empty() {
-                    ui.add_space(16.0);
+                    ui.add_space(10.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("拖入文件或文件夹")
@@ -1878,22 +3134,20 @@ impl StarArcApp {
                                 .color(MIN_MUTED),
                         );
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if minimal_small_button(ui, "添加文件", !busy).clicked() {
-                                if let Some(files) = rfd::FileDialog::new().pick_files() {
-                                    self.add_inputs(files);
-                                    self.status = None;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(162.0, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if minimal_small_button(ui, "添加文件", !busy).clicked() {
+                                    self.pick_input_files();
                                 }
-                            }
-                            if minimal_small_button(ui, "添加文件夹", !busy).clicked() {
-                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                    self.add_inputs(vec![dir]);
-                                    self.status = None;
+                                if minimal_small_button(ui, "添加文件夹", !busy).clicked() {
+                                    self.pick_input_folder();
                                 }
-                            }
-                        });
+                            },
+                        );
                     });
-                    ui.add_space(16.0);
+                    ui.add_space(10.0);
                 } else {
                     let mut remove_idx: Option<usize> = None;
                     ScrollArea::vertical()
@@ -1957,16 +3211,10 @@ impl StarArcApp {
                     ui.add_space(1.0);
                     ui.horizontal(|ui| {
                         if minimal_link_button(ui, "＋ 文件", !busy).clicked() {
-                            if let Some(files) = rfd::FileDialog::new().pick_files() {
-                                self.add_inputs(files);
-                                self.status = None;
-                            }
+                            self.pick_input_files();
                         }
                         if minimal_link_button(ui, "＋ 文件夹", !busy).clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.add_inputs(vec![dir]);
-                                self.status = None;
-                            }
+                            self.pick_input_folder();
                         }
                         if minimal_link_button(ui, "清空", !busy).clicked() {
                             self.inputs.clear();
@@ -2017,6 +3265,7 @@ impl StarArcApp {
                 self.output_custom = false;
                 self.refresh_default_output();
                 self.status = None;
+                save_settings(self.format, self.profile, self.repair_data);
             }
             ui.add_space(6.0);
             ui.label(
@@ -2040,6 +3289,7 @@ impl StarArcApp {
             if new_profile != self.profile && !busy {
                 self.profile = new_profile;
                 self.status = None;
+                save_settings(self.format, self.profile, self.repair_data);
             }
         });
 
@@ -2059,9 +3309,9 @@ impl StarArcApp {
                 let label = if self.show_advanced {
                     "收起选项"
                 } else {
-                    "更多选项…"
+                    "更多选项"
                 };
-                if minimal_link_button(ui, label, !busy).clicked() {
+                if minimal_expand_button(ui, label, self.show_advanced, !busy).clicked() {
                     let ctx = ui.ctx().clone();
                     self.set_show_advanced(!self.show_advanced, &ctx);
                 }
@@ -2107,8 +3357,8 @@ impl StarArcApp {
                     .color(MIN_MUTED),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if minimal_link_button(ui, "…", !busy)
-                    .on_hover_text("另存为")
+                if minimal_link_button(ui, "更改", !busy)
+                    .on_hover_text("另存为…")
                     .clicked()
                 {
                     self.pick_output_path();
@@ -2140,7 +3390,10 @@ impl StarArcApp {
                 && (!self.format.is_single_stream() || self.single_stream_ready());
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if minimal_primary_button(ui, "压缩", can_start).clicked() {
+                    if minimal_primary_button(ui, "压缩", can_start)
+                        .on_hover_text("开始压缩（Ctrl+Enter）")
+                        .clicked()
+                    {
                         let ctx = ui.ctx().clone();
                         self.start_compress(&ctx);
                     }
@@ -2175,6 +3428,12 @@ impl StarArcApp {
                             if minimal_link_button(ui, "更换", !busy).clicked() {
                                 self.pick_archive_dialog();
                             }
+                            if minimal_link_button(ui, "预览", !busy)
+                                .on_hover_text("查看归档内容清单")
+                                .clicked()
+                            {
+                                self.open_preview_window();
+                            }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.vertical(|ui| {
                                     ui.add(
@@ -2196,7 +3455,7 @@ impl StarArcApp {
                         });
                     });
                 } else {
-                    ui.add_space(24.0);
+                    ui.add_space(14.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("拖入压缩包")
@@ -2208,7 +3467,7 @@ impl StarArcApp {
                             self.pick_archive_dialog();
                         }
                     });
-                    ui.add_space(24.0);
+                    ui.add_space(14.0);
                 }
             });
 
@@ -2233,7 +3492,7 @@ impl StarArcApp {
                     .color(MIN_MUTED),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if minimal_link_button(ui, "…", !busy)
+                if minimal_link_button(ui, "更改", !busy)
                     .on_hover_text("更改解压位置")
                     .clicked()
                 {
@@ -2274,6 +3533,13 @@ impl StarArcApp {
             if minimal_link_button(ui, "编辑…", !busy && self.archive.is_some()).clicked() {
                 self.open_edit_window();
             }
+            if minimal_link_button(ui, "验证…", !busy && self.archive.is_some())
+                .on_hover_text("校验归档完整性，不改动原文件")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.start_verify(&ctx);
+            }
             if minimal_link_button(ui, "修复…", !busy).clicked() {
                 let ctx = ui.ctx().clone();
                 self.pick_repair_start(&ctx);
@@ -2296,7 +3562,10 @@ impl StarArcApp {
             let can_start = self.archive.is_some() && self.extract_dest.is_some();
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if minimal_primary_button(ui, "解压", can_start).clicked() {
+                    if minimal_primary_button(ui, "解压", can_start)
+                        .on_hover_text("开始解压（Ctrl+Enter）")
+                        .clicked()
+                    {
                         let ctx = ui.ctx().clone();
                         self.start_extract(&ctx);
                     }
@@ -2316,6 +3585,36 @@ impl eframe::App for StarArcApp {
         if self.ui_style == UiStyle::Minimal {
             ctx.all_styles_mut(apply_minimal_style_to);
         }
+        if std::env::var_os("STARARC_TEST_HOVER").is_some() {
+            ctx.input_mut(|i| {
+                if i.raw.hovered_files.is_empty() {
+                    i.raw.hovered_files.push(egui::HoveredFile {
+                        path: Some(PathBuf::from("demo.txt")),
+                        mime: "text/plain".to_string(),
+                    });
+                }
+            });
+        }
+        self.tick_window_animation(&ctx);
+        if self.ui_style == UiStyle::Minimal {
+            if let Some(need_h) = self.modal_min_height() {
+                let cur_h = ctx.content_rect().height();
+                if cur_h + 2.0 < need_h && self.size_anim.is_none() {
+                    self.animate_window_size(egui::vec2(MIN_MINIMAL_W, need_h), &ctx);
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.is_busy()
+            && !self.exit_after_job
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        if self.exit_after_job && !self.is_busy() {
+            self.exit_after_job = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -2327,9 +3626,11 @@ impl eframe::App for StarArcApp {
             self.handle_drop(dropped);
         }
         self.poll_job(&ctx);
+        self.handle_shortcuts(&ctx);
         if let Some(target) = self.test_switch {
             if self.screenshot_frames >= 6 && !self.test_switch_done {
                 self.test_switch_done = true;
+                self.test_switch_at = Some(ctx.input(|i| i.time));
                 self.set_ui_style(target, &ctx);
             }
             ctx.request_repaint_after(Duration::from_millis(20));
@@ -2337,8 +3638,26 @@ impl eframe::App for StarArcApp {
         if let Some(shot_path) = self.screenshot_path.clone() {
             ctx.request_repaint_after(Duration::from_millis(20));
             self.screenshot_frames += 1;
-            let shot_at = if self.test_switch.is_some() { 35 } else { 10 };
-            if self.screenshot_frames >= shot_at && !self.screenshot_requested {
+            let now = ctx.input(|i| i.time);
+            if self.size_anim.is_some() || self.test_switch.is_some() && !self.test_switch_done {
+                self.screenshot_settle = 0;
+            } else {
+                self.screenshot_settle += 1;
+            }
+            let wait_idle = std::env::var("STARARC_TEST_WAIT_IDLE").is_ok();
+            let shot_ready = if self.test_switch.is_some() {
+                self.test_switch_done
+                    && self
+                        .test_switch_at
+                        .map(|t| now - t >= 0.55)
+                        .unwrap_or(false)
+            } else {
+                self.screenshot_frames >= 10
+                    && self.size_anim.is_none()
+                    && self.screenshot_settle >= 6
+                    && (!wait_idle || !self.is_busy())
+            };
+            if shot_ready && !self.screenshot_requested {
                 self.screenshot_requested = true;
                 ctx.request_screenshot(move |img| {
                     let _ = save_color_image_bmp(&shot_path, &img);
@@ -2348,15 +3667,16 @@ impl eframe::App for StarArcApp {
         }
 
         let (fill, margin) = match self.ui_style {
-            UiStyle::Minimal => (MIN_BG, Margin::symmetric(12, 10)),
+            UiStyle::Minimal => (MIN_BG, Margin::symmetric(12, 8)),
             UiStyle::Detailed => (BG, Margin::symmetric(22, 16)),
         };
-        egui::CentralPanel::default()
+        let is_minimal = self.ui_style == UiStyle::Minimal;
+        let panel = egui::CentralPanel::default()
             .frame(Frame::new().fill(fill).inner_margin(margin))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, is_minimal])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         match self.ui_style {
@@ -2372,9 +3692,25 @@ impl eframe::App for StarArcApp {
                                 }
                             }
                         }
-                    });
+                    })
             });
+        if is_minimal {
+            self.fit_minimal_window(&ctx, panel.inner.content_size.y);
+        }
+        if !self.confirm_close
+            && !self.help_open
+            && !self.history_open
+            && !self.preview_open
+            && self.confirm_overwrite.is_none()
+        {
+            drop_overlay(&ctx, self.ui_style, self.tab, self.is_busy());
+        }
         self.edit_window(&ctx);
+        self.preview_window(&ctx);
+        self.help_window(&ctx);
+        self.history_window(&ctx);
+        self.overwrite_modal(&ctx);
+        self.close_confirm_modal(&ctx);
     }
 }
 
@@ -2412,6 +3748,65 @@ fn drop_card(ui: &mut Ui, drag_hot: bool, add: impl FnOnce(&mut Ui)) {
                 add(ui);
             });
         });
+}
+
+fn drop_overlay(ctx: &egui::Context, style: UiStyle, tab: Tab, busy: bool) {
+    if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let rect = ctx.content_rect();
+    let (fill, border, text_main, text_sub) = match style {
+        UiStyle::Minimal => (
+            Color32::from_rgba_unmultiplied(248, 248, 246, 244),
+            MIN_ACCENT,
+            MIN_TEXT,
+            MIN_MUTED,
+        ),
+        UiStyle::Detailed => (
+            Color32::from_rgba_unmultiplied(245, 244, 240, 244),
+            ACCENT,
+            TEXT,
+            TEXT_MUTED,
+        ),
+    };
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("stararc_drop_overlay"),
+    ));
+    painter.rect_filled(rect, CornerRadius::same(0), fill);
+    painter.rect_stroke(
+        rect.shrink(6.0),
+        CornerRadius::same(10),
+        Stroke::new(2.0, border),
+        StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        rect.center() - Vec2::new(0.0, 42.0),
+        Vec2::new(30.0, 24.0),
+    );
+    draw_drop_icon(&painter, icon_rect, border);
+    let (title, subtitle) = if busy {
+        ("任务进行中", "请等待当前任务完成后再拖入")
+    } else {
+        match tab {
+            Tab::Compress => ("松开鼠标，添加到压缩列表", "支持文件与文件夹"),
+            Tab::Extract => ("松开鼠标，选择这个压缩包", "支持 STAR / ZIP / 7Z / RAR / TAR 等"),
+        }
+    };
+    painter.text(
+        rect.center() - Vec2::new(0.0, 2.0),
+        egui::Align2::CENTER_CENTER,
+        title,
+        theme::font(15.0, true),
+        text_main,
+    );
+    painter.text(
+        rect.center() + Vec2::new(0.0, 22.0),
+        egui::Align2::CENTER_CENTER,
+        subtitle,
+        theme::font(12.0, false),
+        text_sub,
+    );
 }
 
 fn draw_drop_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
@@ -2590,6 +3985,11 @@ fn soft_button_styled(ui: &mut Ui, label: &str, selected: bool, disabled: bool) 
         )
     })
     .inner
+    .on_hover_cursor(if disabled {
+        egui::CursorIcon::Default
+    } else {
+        egui::CursorIcon::PointingHand
+    })
 }
 
 fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
@@ -2636,11 +4036,19 @@ fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
         )
     })
     .inner
+    .on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    })
 }
 
 fn progress_ui(ui: &mut Ui, stage: &str, progress: f32, job: Option<&RunningJob>) {
+    let cancelling = job
+        .map(|j| j.cancel.load(Ordering::Relaxed))
+        .unwrap_or(false);
     ui.horizontal(|ui| {
-        let bar_w = (ui.available_width() - 112.0).max(120.0);
+        let bar_w = (ui.available_width() - if cancelling { 166.0 } else { 108.0 }).max(120.0);
         ui.add(
             egui::ProgressBar::new(progress.clamp(0.0, 1.0))
                 .desired_width(bar_w)
@@ -2653,21 +4061,36 @@ fn progress_ui(ui: &mut Ui, stage: &str, progress: f32, job: Option<&RunningJob>
                 .font(theme::font(12.5, true))
                 .color(ACCENT),
         );
+        if cancelling {
+            ui.label(
+                RichText::new("取消中…")
+                    .font(theme::font(12.0, false))
+                    .color(TEXT_MUTED),
+            );
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if stage.is_empty() { "处理中" } else { stage })
+                .font(theme::font(12.5, false))
+                .color(TEXT_MUTED),
+        );
         if let Some(job) = job {
-            if job.cancel.load(Ordering::Relaxed) {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let elapsed = format_elapsed(job.started.elapsed().as_secs_f32());
+                let text = if cancelling {
+                    format!("正在取消…  已用 {elapsed}")
+                } else {
+                    format!("已用 {elapsed}")
+                };
                 ui.label(
-                    RichText::new("正在取消…")
+                    RichText::new(text)
                         .font(theme::font(12.0, false))
                         .color(TEXT_MUTED),
                 );
-            }
+            });
         }
     });
-    ui.label(
-        RichText::new(if stage.is_empty() { "处理中" } else { stage })
-            .font(theme::font(12.5, false))
-            .color(TEXT_MUTED),
-    );
 }
 
 fn status_ui(ui: &mut Ui, status: &Option<Status>, last_output: Option<&Path>) {
@@ -2698,6 +4121,12 @@ fn status_ui(ui: &mut Ui, status: &Option<Status>, last_output: Option<&Path>) {
                                 if soft_button(ui, "打开位置", false).clicked() {
                                     open_in_explorer(out);
                                 }
+                                if soft_button(ui, "复制路径", false)
+                                    .on_hover_text("复制输出路径到剪贴板")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(out.display().to_string());
+                                }
                             });
                         }
                     }
@@ -2707,8 +4136,8 @@ fn status_ui(ui: &mut Ui, status: &Option<Status>, last_output: Option<&Path>) {
 }
 
 fn apply_minimal_style_to(style: &mut egui::Style) {
-    style.spacing.item_spacing = Vec2::new(6.0, 5.0);
-    style.spacing.button_padding = Vec2::new(8.0, 3.0);
+    style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+    style.spacing.button_padding = Vec2::new(8.0, 2.0);
     style.spacing.interact_size.y = 24.0;
     style.spacing.combo_width = 100.0;
     style.spacing.window_margin = Margin::same(8);
@@ -2774,6 +4203,162 @@ fn apply_minimal_style(ui: &mut Ui) {
     apply_minimal_style_to(ui.style_mut());
 }
 
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+fn draw_mode_switch_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    color: Color32,
+    to_detailed: bool,
+    hover_t: f32,
+) {
+    let stroke = Stroke::new(1.4, color);
+    if to_detailed {
+        // 三个滑杆：悬停时滑块交错滑动，提示“进入更多设置”
+        for (i, dy) in [-4.5f32, 0.0, 4.5].iter().enumerate() {
+            let y = center.y + dy;
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - 5.5, y),
+                    egui::pos2(center.x + 5.5, y),
+                ],
+                Stroke::new(1.2, color.gamma_multiply(0.82)),
+            );
+            let dir = if i == 1 { -1.0 } else { 1.0 };
+            let kx = center.x + dir * (1.2 + 2.2 * hover_t);
+            painter.circle_filled(egui::pos2(kx, y), 1.65, color);
+        }
+    } else {
+        // 四角向中心收拢：悬停时收紧，提示“回到极简”
+        let half = 5.6 - 1.2 * hover_t;
+        let arm = 2.8;
+        for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let cx = center.x + sx * half;
+            let cy = center.y + sy * half;
+            painter.line_segment(
+                [egui::pos2(cx, cy), egui::pos2(cx - sx * arm, cy)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(cx, cy), egui::pos2(cx, cy - sy * arm)],
+                stroke,
+            );
+        }
+        painter.rect_filled(
+            egui::Rect::from_center_size(center, Vec2::splat(2.4 + 0.8 * hover_t)),
+            CornerRadius::same(1),
+            color.gamma_multiply(0.72),
+        );
+    }
+}
+
+fn mode_switch_button(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    to_detailed: bool,
+    enabled: bool,
+) -> Response {
+    let size = Vec2::new(112.0, 28.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let response = if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if to_detailed {
+                "切换到完整界面（Ctrl+M）"
+            } else {
+                "切换到极简界面（Ctrl+M）"
+            })
+    } else {
+        response
+    };
+    let ctx = ui.ctx().clone();
+    let hover_t = ctx.animate_bool_with_time(response.id.with("hover"), enabled && response.hovered(), 0.18);
+    let press_t = ctx.animate_bool_with_time(
+        response.id.with("press"),
+        enabled && response.is_pointer_button_down_on(),
+        0.07,
+    );
+    let (base_bg, hover_bg, ring_rgb): (Color32, Color32, (u8, u8, u8)) = if to_detailed {
+        (MIN_ACCENT, Color32::from_rgb(66, 75, 82), (122, 134, 142))
+    } else {
+        (ACCENT, ACCENT_HOVER, (166, 200, 195))
+    };
+    let (mut bg, mut fg) = if enabled {
+        (mix_color(base_bg, hover_bg, hover_t), Color32::WHITE)
+    } else {
+        (Color32::from_rgb(229, 232, 234), MIN_FAINT)
+    };
+    if press_t > 0.0 && enabled {
+        bg = mix_color(bg, Color32::from_rgb(20, 24, 27), 0.18 * press_t);
+    }
+    fg = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), (fg.a() as f32 * (1.0 - 0.12 * press_t)) as u8);
+
+    let painter = ui.painter();
+    let r = rect.shrink(0.8 * press_t);
+    if enabled && hover_t > 0.01 {
+        let glow = Color32::from_rgba_unmultiplied(
+            ring_rgb.0,
+            ring_rgb.1,
+            ring_rgb.2,
+            (72.0 * hover_t) as u8,
+        );
+        painter.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(15),
+            Stroke::new(1.6, glow),
+            StrokeKind::Outside,
+        );
+    }
+    let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, if enabled { 28 } else { 0 });
+    painter.rect_filled(
+        r.translate(Vec2::new(0.0, 1.0)),
+        CornerRadius::same(14),
+        shadow,
+    );
+    painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(bg.r(), bg.g(), bg.b()));
+    draw_mode_switch_icon(
+        painter,
+        egui::pos2(r.left() + 15.0, r.center().y),
+        fg,
+        to_detailed,
+        hover_t,
+    );
+    painter.text(
+        egui::pos2(r.left() + 27.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        theme::font(12.0, true),
+        fg,
+    );
+    // 尾部箭头：悬停向右滑动，提示可切换
+    let ax = r.right() - 12.5 + 2.2 * hover_t + 0.8 * press_t;
+    let ay = r.center().y;
+    let arrow = Stroke::new(1.5, fg);
+    painter.line_segment(
+        [egui::pos2(ax - 2.0, ay - 3.2), egui::pos2(ax + 0.8, ay)],
+        arrow,
+    );
+    painter.line_segment(
+        [egui::pos2(ax + 0.8, ay), egui::pos2(ax - 2.0, ay + 3.2)],
+        arrow,
+    );
+    let _ = id_salt;
+    response
+}
+
 fn minimal_tab_button(ui: &mut Ui, label: &str, selected: bool, enabled: bool) -> Response {
     ui.add_enabled(
         enabled,
@@ -2799,8 +4384,76 @@ fn minimal_link_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
         )
         .frame(false)
         .corner_radius(CornerRadius::same(4))
-        .min_size(Vec2::new(0.0, 20.0)),
+        .min_size(Vec2::new(0.0, 24.0)),
     )
+    .on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    })
+}
+
+fn minimal_expand_button(ui: &mut Ui, label: &str, expanded: bool, enabled: bool) -> Response {
+    let font = theme::font(11.5, false);
+    let label_w = ui
+        .fonts_mut(|f| {
+            f.layout_no_wrap(label.to_string(), font.clone(), MIN_MUTED)
+                .size()
+                .x
+        });
+    let size = Vec2::new(label_w + 30.0, 26.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && response.hovered();
+    let anim_id = ui.make_persistent_id("minimal_expand_chevron");
+    let t = ui
+        .ctx()
+        .animate_value_with_time(anim_id, if expanded { 1.0 } else { 0.0 }, 0.16);
+    if (t - if expanded { 1.0 } else { 0.0 }).abs() > 0.005 {
+        ui.ctx().request_repaint();
+    }
+    let visuals = if !enabled {
+        (Color32::TRANSPARENT, MIN_LINE, MIN_FAINT)
+    } else if hovered {
+        (MIN_SOFT, MIN_ACCENT, MIN_TEXT)
+    } else {
+        (Color32::TRANSPARENT, MIN_LINE, MIN_MUTED)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        visuals.0,
+        Stroke::new(1.0, visuals.1),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 9.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        visuals.2,
+    );
+    let c = egui::pos2(rect.right() - 12.0, rect.center().y);
+    let angle = t * std::f32::consts::PI;
+    let (sin_a, cos_a) = angle.sin_cos();
+    let mut pts = [egui::Pos2::ZERO; 3];
+    for (i, (x, y)) in [(-3.6_f32, -1.8_f32), (0.0, 1.8), (3.6, -1.8)].iter().enumerate() {
+        pts[i] = c + Vec2::new(x * cos_a - y * sin_a, x * sin_a + y * cos_a);
+    }
+    painter.add(egui::Shape::line(
+        pts.to_vec(),
+        Stroke::new(1.4, visuals.2),
+    ));
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 fn minimal_small_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
@@ -2814,6 +4467,11 @@ fn minimal_small_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
         .corner_radius(CornerRadius::same(4))
         .min_size(Vec2::new(0.0, 24.0)),
     )
+    .on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    })
 }
 
 fn minimal_primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
@@ -2850,17 +4508,34 @@ fn minimal_primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
                     .color(if enabled { Color32::WHITE } else { MIN_FAINT }),
             )
             .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(72.0, 26.0)),
+            .min_size(Vec2::new(76.0, 28.0)),
         )
     })
     .inner
+    .on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    })
 }
 
 fn minimal_progress_ui(ui: &mut Ui, stage: &str, progress: f32, job: Option<&RunningJob>) {
+    let cancelling = job
+        .map(|j| j.cancel.load(Ordering::Relaxed))
+        .unwrap_or(false);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(job) = job {
-                if minimal_link_button(ui, "取消", true).clicked() {
+                if cancelling {
+                    ui.label(
+                        RichText::new("取消中…")
+                            .font(theme::font(11.0, false))
+                            .color(MIN_MUTED),
+                    );
+                } else if minimal_link_button(ui, "取消", true)
+                    .on_hover_text("取消任务（Esc）")
+                    .clicked()
+                {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
             }
@@ -2881,11 +4556,134 @@ fn minimal_progress_ui(ui: &mut Ui, stage: &str, progress: f32, job: Option<&Run
             });
         });
     });
-    ui.label(
-        RichText::new(if stage.is_empty() { "处理中" } else { stage })
-            .font(theme::font(11.0, false))
-            .color(MIN_FAINT),
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if stage.is_empty() { "处理中" } else { stage })
+                .font(theme::font(11.0, false))
+                .color(MIN_FAINT),
+        );
+        if let Some(job) = job {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let elapsed = format_elapsed(job.started.elapsed().as_secs_f32());
+                let text = if cancelling {
+                    format!("正在取消… 已用 {elapsed}")
+                } else {
+                    format!("已用 {elapsed}")
+                };
+                ui.label(
+                    RichText::new(text)
+                        .font(theme::font(11.0, false))
+                        .color(MIN_FAINT),
+                );
+            });
+        }
+    });
+}
+
+fn preview_stats(entries: &[EntryInfo]) -> (usize, usize, u64, usize) {
+    let mut files = 0usize;
+    let mut dirs = 0usize;
+    let mut total_size = 0u64;
+    let mut encrypted = 0usize;
+    for e in entries {
+        if e.is_dir {
+            dirs += 1;
+        } else {
+            files += 1;
+            total_size = total_size.saturating_add(e.size);
+        }
+        if e.encrypted {
+            encrypted += 1;
+        }
+    }
+    (files, dirs, total_size, encrypted)
+}
+
+fn entry_matches_filter(name: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    name.to_lowercase().contains(&q)
+}
+
+fn help_button(ui: &mut Ui, compact: bool) -> Response {
+    let size = if compact { 24.0 } else { 26.0 };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hovered = response.hovered();
+    let (fg, bg, stroke) = if compact {
+        (
+            if hovered { MIN_TEXT } else { MIN_MUTED },
+            if hovered { MIN_SOFT } else { Color32::TRANSPARENT },
+            if hovered { MIN_ACCENT } else { MIN_LINE },
+        )
+    } else {
+        (
+            if hovered { TEXT } else { TEXT_MUTED },
+            if hovered { ACCENT_SOFT } else { Color32::TRANSPARENT },
+            if hovered { ACCENT_BORDER } else { LINE },
+        )
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same((size * 0.5) as u8),
+        bg,
+        Stroke::new(1.0, stroke),
+        StrokeKind::Inside,
     );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "?",
+        theme::font(12.0, true),
+        fg,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn history_button(ui: &mut Ui, compact: bool) -> Response {
+    let size = if compact {
+        Vec2::new(40.0, 24.0)
+    } else {
+        Vec2::new(50.0, 28.0)
+    };
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let (fg, bg, stroke) = if compact {
+        (
+            if hovered { MIN_TEXT } else { MIN_MUTED },
+            if hovered { MIN_SOFT } else { Color32::TRANSPARENT },
+            if hovered { MIN_ACCENT } else { MIN_LINE },
+        )
+    } else {
+        (
+            if hovered { TEXT } else { TEXT_MUTED },
+            if hovered { ACCENT_SOFT } else { Color32::TRANSPARENT },
+            if hovered { ACCENT_BORDER } else { LINE },
+        )
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same((size.y * 0.5) as u8),
+        bg,
+        Stroke::new(1.0, stroke),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "最近",
+        theme::font(if compact { 11.0 } else { 12.0 }, false),
+        fg,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn format_elapsed(secs: f32) -> String {
+    let total = secs.max(0.0).round() as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
 }
 
 fn minimal_status_ui(ui: &mut Ui, st: &Status, last_output: Option<&Path>) {
@@ -2907,6 +4705,12 @@ fn minimal_status_ui(ui: &mut Ui, st: &Status, last_output: Option<&Path>) {
             if let Some(out) = last_output {
                 if minimal_link_button(ui, "打开位置", true).clicked() {
                     open_in_explorer(out);
+                }
+                if minimal_link_button(ui, "复制路径", true)
+                    .on_hover_text("复制输出路径到剪贴板")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(out.display().to_string());
                 }
             }
         }
@@ -2960,5 +4764,95 @@ fn open_in_explorer(path: &Path) {
     #[cfg(not(windows))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        entry_matches_filter, format_elapsed, format_history_time, parse_format_key, preview_stats,
+        push_history, HistoryEntry, SavedSettings,
+    };
+    use crate::container::{ArchiveFormat, Profile};
+
+    #[test]
+    fn edit_filter_matches_case_and_chinese() {
+        assert!(entry_matches_filter("src/docs/README.md", ""));
+        assert!(entry_matches_filter("src/docs/README.md", "readme"));
+        assert!(entry_matches_filter("src/docs/README.md", "  DOCS  "));
+        assert!(entry_matches_filter("资料/日志 中文.txt", "日志"));
+        assert!(!entry_matches_filter("src/docs/README.md", "missing"));
+        assert!(!entry_matches_filter("src/docs/README.md", "图片"));
+    }
+
+    #[test]
+    fn elapsed_time_formats_minutes_and_seconds() {
+        assert_eq!(format_elapsed(-2.0), "00:00");
+        assert_eq!(format_elapsed(0.0), "00:00");
+        assert_eq!(format_elapsed(59.4), "00:59");
+        assert_eq!(format_elapsed(61.0), "01:01");
+        assert_eq!(format_elapsed(3599.0), "59:59");
+        assert_eq!(format_elapsed(3600.0), "60:00");
+    }
+
+    #[test]
+    fn history_deduplicates_by_output_and_keeps_latest_eight() {
+        let entry = |i: usize, out: &str| HistoryEntry {
+            kind: "压缩".into(),
+            message: format!("任务 {i}"),
+            output: out.into(),
+            unix_time: i as u64,
+        };
+        let mut list = Vec::new();
+        for i in 0..10 {
+            push_history(&mut list, entry(i, &format!("out-{i}.star")));
+        }
+        assert_eq!(list.len(), 8);
+        assert_eq!(list[0].output, "out-9.star");
+        assert_eq!(list[7].output, "out-2.star");
+        // 同一输出路径只保留最新一条并置顶
+        push_history(&mut list, entry(99, "out-5.star"));
+        assert_eq!(list.len(), 8);
+        assert_eq!(list[0].message, "任务 99");
+        assert_eq!(list.iter().filter(|e| e.output == "out-5.star").count(), 1);
+    }
+
+    #[test]
+    fn history_time_uses_china_time() {
+        assert_eq!(format_history_time(0), "1970-01-01 08:00");
+        assert_eq!(format_history_time(1_798_160_145), "2026-12-25 08:55");
+    }
+
+    #[test]
+    fn saved_settings_roundtrip_and_unknown_keys_fall_back() {
+        let text = r#"{"format":"tar.gz","profile":"extreme","repair_data":false}"#;
+        let saved: SavedSettings = serde_json::from_str(text).unwrap();
+        assert_eq!(parse_format_key(&saved.format), Some(ArchiveFormat::TarGz));
+        assert_eq!(
+            Profile::from_cli(&saved.profile),
+            Some(Profile::Extreme)
+        );
+        assert!(!saved.repair_data);
+        assert_eq!(parse_format_key("unknown-format"), None);
+        assert_eq!(Profile::from_cli("unknown"), None);
+    }
+
+    #[test]
+    fn preview_stats_counts_files_dirs_size_and_encryption() {
+        use crate::ops::EntryInfo;
+        let mk = |name: &str, size: u64, is_dir: bool, encrypted: bool| EntryInfo {
+            name: name.into(),
+            size,
+            is_dir,
+            encrypted,
+        };
+        let entries = vec![
+            mk("docs", 0, true, false),
+            mk("docs/a.txt", 1024, false, false),
+            mk("docs/b.bin", 2048, false, true),
+        ];
+        let (files, dirs, total, encrypted) = preview_stats(&entries);
+        assert_eq!((files, dirs, total, encrypted), (2, 1, 3072, 1));
+        assert_eq!(preview_stats(&[]), (0, 0, 0, 0));
     }
 }

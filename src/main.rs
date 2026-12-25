@@ -9,13 +9,13 @@ fn main() -> eframe::Result<()> {
     let _ = stararc::assoc::ensure_star_association(None);
     let icon = theme::generate_icon();
     let (width, height) = match load_ui_style() {
-        UiStyle::Minimal => (520.0, 380.0),
+        UiStyle::Minimal => (520.0, 320.0),
         UiStyle::Detailed => (780.0, 640.0),
     };
     let viewport = egui::ViewportBuilder::default()
         .with_title("简压")
         .with_inner_size([width, height])
-        .with_min_inner_size([460.0, 320.0])
+        .with_min_inner_size([440.0, 240.0])
         .with_app_id("jianya")
         .with_icon(Arc::new(icon));
     let options = eframe::NativeOptions {

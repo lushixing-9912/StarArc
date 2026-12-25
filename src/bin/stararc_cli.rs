@@ -5,7 +5,9 @@ use stararc::formats::{
     detect_kind, describe_archive, extract_any_with_password, inspect_archive_with_password,
     ArchiveKind,
 };
-use stararc::ops::{edit_archive, list_entries, merge_archive, repair_archive, EditOptions};
+use stararc::ops::{
+    edit_archive, list_entries, merge_archive, repair_archive, verify_archive, EditOptions,
+};
 use stararc::util::{
     default_extract_dir, format_bytes, split_part_base_name, unique_path, ProgressCtx,
 };
@@ -29,8 +31,10 @@ fn usage() {
          edit <压缩包> [--password <密码>] [--add <文件或目录>]... [--delete <条目>]... [--rename <旧=新>]...\n\
          repair <压缩包> [--output <输出文件>] [--password <密码>]   （支持 star 与 zip）\n\
          merge <分卷或原归档名> [--output <输出文件>]               合并 .part001/.part002…\n\
+         verify <压缩包> [--password <密码>]      解出到临时目录校验完整性（不修改归档）\n\
          formats                          列出可创建与可解压的格式\n\
-         associate [--exe <程序路径>]     注册 .star 关联、右键菜单（当前用户）"
+         associate [--exe <程序路径>]     注册 .star 关联、右键菜单（当前用户）\n\
+         version                          显示版本信息"
     );
 }
 
@@ -484,6 +488,40 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let mut path: Option<PathBuf> = None;
+    let mut password: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--password" | "-p" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--password 缺少参数".to_string())?;
+                password = Some(v.clone());
+            }
+            other => {
+                if path.is_some() {
+                    return Err("verify 只能指定一个压缩包".into());
+                }
+                path = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+    let path = path.ok_or_else(|| "verify 需要压缩包路径".to_string())?;
+    let report = verify_archive(&path, password.as_deref(), &ProgressCtx::silent())?;
+    println!(
+        "校验通过：{} 个文件，{} 个目录，原始共 {}（{}）",
+        report.files,
+        report.dirs,
+        format_bytes(report.bytes),
+        path.display()
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -512,12 +550,16 @@ fn run() -> Result<(), String> {
         "merge" => {
             cmd_merge(&args[1..])?;
         }
+        "verify" => {
+            cmd_verify(&args[1..])?;
+        }
         "formats" => {
             println!("可创建格式（create --format）：");
             for f in ArchiveFormat::ALL {
                 println!("  {:<8} {}  扩展名 .{}", f.cli_key(), f.label(), f.extension());
             }
             println!("仅解压格式：rar、rar5（以及以上全部可创建格式）");
+            println!("STAR 档位：standard（BCJ+LZMA2）| extreme（LZMA2 与 ZPAQ 5 试压取小）| store（仅打包）");
             println!("密码加密：star / zip / 7z；修复数据：star（默认开启）；分卷：所有格式");
         }
         "associate" => {
@@ -596,6 +638,11 @@ fn run() -> Result<(), String> {
                     }
                 );
             }
+        }
+        "version" | "--version" | "-V" => {
+            println!("简压（StarArc）{}", env!("CARGO_PKG_VERSION"));
+            println!("简洁、可靠的本地压缩工具 · Rust / egui · MIT");
+            println!("源码：https://github.com/lushixing-9912/StarArc");
         }
         "-h" | "--help" | "help" => usage(),
         other => return Err(format!("未知命令：{other}")),
